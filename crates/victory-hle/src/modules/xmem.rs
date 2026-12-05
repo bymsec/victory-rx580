@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -203,7 +204,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -211,13 +212,19 @@ pub extern "system" fn XMemVirtualAlloc(
             kind,
             protect,
             if constrained {
-                &mut parameter
+                parameter
             } else {
                 std::ptr::null_mut()
             },
             constrained.into(),
         )
     };
+    let mut at = allocate(&mut parameter);
+    // A constrained 32-bit request that found no room below 4 GiB can use
+    // one of the address ranges reserved for the title at startup.
+    if at.is_null() && constrained && highest < FOUR_GIB {
+        at = low_guards::retry(size, || allocate(&mut parameter));
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -1289,6 +1296,131 @@ fn port_on() -> bool {
                 .is_some_and(|mb| mb > 0.0)
     });
     *ON
+}
+
+/// End of the address range used by the title's 32-bit graphics allocations.
+const FOUR_GIB: usize = 1 << 32;
+
+/// Keep low address space free for the title's 32-bit graphics heap. Windows
+/// and GPU drivers can otherwise consume or fragment this range before the
+/// title requests its 185 MiB reservation.
+pub mod low_guards {
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc,
+        VirtualFree, VirtualQuery,
+    };
+
+    use super::FOUR_GIB;
+
+    /// Leave the first 256 MiB of free low address space to the host.
+    const SLACK: usize = 256 << 20;
+    const GRANULE: usize = 64 << 10;
+
+    static GUARDS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    fn guards() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+        GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Return currently free, allocation-granularity-aligned address runs.
+    fn free_runs(from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut at = from.max(GRANULE);
+        while at < to {
+            // SAFETY: VirtualQuery fills this plain data structure.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: output pointer and size match MEMORY_BASIC_INFORMATION.
+            if unsafe {
+                VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info))
+            } == 0
+            {
+                break;
+            }
+            let base = info.BaseAddress as usize;
+            let end = (base + info.RegionSize).min(to);
+            if info.State == MEM_FREE {
+                let start = base.max(from).next_multiple_of(GRANULE);
+                let end = end & !(GRANULE - 1);
+                if end > start {
+                    runs.push((start, end - start));
+                }
+            }
+            at = base + info.RegionSize;
+        }
+        runs
+    }
+
+    /// Reserve one free run as inaccessible address space.
+    fn guard(base: usize, bytes: usize) -> bool {
+        // SAFETY: the run was just queried as free; this reserves VA only.
+        let at = unsafe { VirtualAlloc(base as *const _, bytes, MEM_RESERVE, PAGE_NOACCESS) };
+        at as usize == base
+    }
+
+    /// Protect free space below 4 GiB early, before image and GPU allocations.
+    pub fn install() {
+        let mut guards = guards();
+        let mut slack = SLACK;
+        for (mut base, mut bytes) in free_runs(0, FOUR_GIB) {
+            let left = slack.min(bytes);
+            base += left;
+            bytes -= left;
+            slack -= left;
+            if bytes > 0 && guard(base, bytes) {
+                guards.push((base, bytes));
+            }
+        }
+        let total: usize = guards.iter().map(|guard| guard.1).sum();
+        tracing::info!(
+            guards = guards.len(),
+            mb = total >> 20,
+            "space below 4 GiB kept for the title"
+        );
+    }
+
+    /// Release guards one at a time until the constrained allocation succeeds,
+    /// then reserve again any part of each released run that remains free.
+    pub(crate) fn retry(
+        bytes: usize,
+        mut allocate: impl FnMut() -> *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
+        // Preserve the allocation's error across the query/reserve operations.
+        // SAFETY: reads this thread's last-error value.
+        let mut error = unsafe { GetLastError() };
+        let mut guards = guards();
+        let mut candidates = guards.clone();
+        candidates.sort_unstable_by_key(|&(_, size)| {
+            let fits = size >= bytes;
+            (!fits, if fits { size } else { usize::MAX - size })
+        });
+
+        for (base, size) in candidates {
+            // SAFETY: this is a reservation owned by GUARDS.
+            if unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) } == 0 {
+                continue;
+            }
+            guards.retain(|&(guard_base, _)| guard_base != base);
+            let at = allocate();
+            // SAFETY: reads this thread's last-error value after allocation.
+            error = unsafe { GetLastError() };
+            for (start, len) in free_runs(base, base + size) {
+                if guard(start, len) {
+                    guards.push((start, len));
+                }
+            }
+            if !at.is_null() {
+                return at;
+            }
+        }
+
+        // SAFETY: restore the allocation's error for the caller's diagnostic.
+        unsafe { SetLastError(error) };
+        std::ptr::null_mut()
+    }
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
