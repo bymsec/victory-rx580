@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod audio_mix;
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
