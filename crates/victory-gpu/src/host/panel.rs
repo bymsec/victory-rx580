@@ -45,6 +45,9 @@ const PANEL_POS: u32 = 8;
 /// The visible yellow-bordered pill shrinks tightly to the single-line text inside this canvas.
 const BANNER_W: u32 = 360;
 const BANNER_H: u32 = 19;
+/// Top-centre boot/resumed pipeline preparation card with progress bar + skip prompt.
+const PREP_W: u32 = 420;
+const PREP_H: u32 = 44;
 /// Screen margin from the top edge for the loading banner in logical pixels.
 const BANNER_TOP: u32 = 8;
 /// Show banner after pending pipeline count stays > 0 for at least this long.
@@ -1312,6 +1315,152 @@ impl LoadingBanner {
     }
 }
 
+/// Paints the top-centre boot/resumed pipeline preparation card with progress
+/// counts, progress bar, optional ETA, and the `"Skip waiting (Enter / A)"`
+/// prompt onto a logical `PREP_W x PREP_H` canvas.
+fn paint_prep_banner(snap: &crate::pipeline::prep::PrepSnapshot) -> Canvas {
+    let mut c = Canvas::new(PREP_W, PREP_H, [0, 0, 0, 0]);
+    let pct = if snap.total > 0 {
+        ((snap.made.min(snap.total) * 100) / snap.total).min(100)
+    } else {
+        0
+    };
+    let line1 = if snap.total > 0 {
+        match snap.eta_secs {
+            Some(eta) => format!(
+                "Preparing pipelines {} / {} ({}%) - ETA {}s",
+                format_thousands(snap.made.min(snap.total)),
+                format_thousands(snap.total),
+                pct,
+                eta
+            ),
+            None => format!(
+                "Preparing pipelines {} / {} ({}%)",
+                format_thousands(snap.made.min(snap.total)),
+                format_thousands(snap.total),
+                pct
+            ),
+        }
+    } else {
+        "Preparing pipelines...".to_owned()
+    };
+    let line2 = "Skip waiting (Enter / A)";
+    let text_w = |s: &str| -> u32 {
+        let n = s.len() as u32;
+        if n == 0 { 0 } else { n * (GLYPH.0 + 1) - 1 }
+    };
+    let w1 = text_w(&line1);
+    let w2 = text_w(line2);
+    let box_w = (w1.max(w2) + 24).clamp(260, PREP_W);
+    let box_x = PREP_W.saturating_sub(box_w) / 2;
+    c.rect(box_x, 0, box_w, PREP_H, BANNER_BG);
+    c.border(box_x, 0, box_w, PREP_H, LABEL);
+
+    // Row 1: title + progress + ETA
+    let tx1 = box_x + box_w.saturating_sub(w1) / 2;
+    c.text(tx1, 6, 1, WHITE, &line1);
+
+    // Row 2: progress bar
+    let bar_x = box_x + 12;
+    let bar_w = box_w.saturating_sub(24);
+    let bar_y = 17;
+    let bar_h = 6;
+    c.rect(bar_x, bar_y, bar_w, bar_h, BAR_BG);
+    if snap.total > 0 && bar_w > 0 {
+        let fill_w = ((snap.made.min(snap.total) * u64::from(bar_w)) / snap.total) as u32;
+        if fill_w > 0 {
+            let color = if pct >= 100 { GREEN } else { BAR_FILL_LO };
+            c.rect(bar_x, bar_y, fill_w.min(bar_w), bar_h, color);
+        }
+    }
+
+    // Row 3: clear skip prompt button pill
+    let pill_w = (w2 + 12).min(box_w.saturating_sub(12));
+    let pill_x = box_x + box_w.saturating_sub(pill_w) / 2;
+    let pill_y = 27;
+    let pill_h = 13;
+    c.rect(pill_x, pill_y, pill_w, pill_h, [28, 34, 46, 240]);
+    c.border(pill_x, pill_y, pill_w, pill_h, YELLOW);
+    let tx2 = pill_x + pill_w.saturating_sub(w2) / 2;
+    c.text(tx2, pill_y + 3, 1, YELLOW, line2);
+    c
+}
+
+/// Top-centre boot/resumed pipeline preparation banner with skip prompt.
+struct PrepBanner {
+    last_paint: Option<Instant>,
+    last_key: Option<(u64, u64, Option<u64>)>,
+    buffers: Option<Buffers>,
+    failed: bool,
+}
+
+impl PrepBanner {
+    fn new() -> Self {
+        Self {
+            last_paint: None,
+            last_key: None,
+            buffers: None,
+            failed: false,
+        }
+    }
+
+    /// Draws the preparation card when `PrepState::Waiting` is active.
+    /// Returns `true` if the card is currently active (so the secondary loading
+    /// banner stays hidden and does not overlap).
+    fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> bool {
+        if crate::pipeline::prep::state() != crate::pipeline::prep::PrepState::Waiting {
+            return false;
+        }
+        if self.failed {
+            return true;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let snap = crate::pipeline::prep::snapshot();
+        let now = Instant::now();
+        let scale = scale(height);
+        let mut need_paint = false;
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            if let Some(old) = self.buffers.take() {
+                let (ow, oh) = old.dims();
+                let est = u64::from(ow) * u64::from(oh) * 4 * 3;
+                PANEL_FORGOTTEN[0].fetch_add(1, Ordering::Relaxed);
+                PANEL_FORGOTTEN[1].fetch_add(est, Ordering::Relaxed);
+                std::mem::forget(old);
+            }
+            self.buffers = Buffers::new_sized(host, format, scale, PREP_W, PREP_H);
+            self.failed = self.buffers.is_none();
+            need_paint = true;
+        }
+        let Some(buffers) = &mut self.buffers else { return true };
+        let key = (snap.made, snap.total, snap.eta_secs);
+        if !need_paint && self.last_key != Some(key) {
+            let due = self.last_paint.is_none_or(|t| now.saturating_duration_since(t) >= EVERY);
+            if due {
+                need_paint = true;
+            }
+        }
+        if need_paint {
+            let canvas = paint_prep_banner(&snap);
+            buffers.write_canvas(&canvas);
+            self.last_key = Some(key);
+            self.last_paint = Some(now);
+        }
+        let (w, _) = buffers.dims();
+        let x0 = width.saturating_sub(w) / 2;
+        let y0 = BANNER_TOP * scale;
+        buffers.draw_at(host, list, back, (width, height), (x0, y0));
+        true
+    }
+}
+
 /// The panel of a presenter.
 pub(super) struct Panel {
     since: Instant,
@@ -1329,6 +1478,7 @@ pub(super) struct Panel {
     buffers: Option<Buffers>,
     failed: bool,
     banner: LoadingBanner,
+    prep: PrepBanner,
 }
 
 impl Panel {
@@ -1349,6 +1499,7 @@ impl Panel {
             buffers: None,
             failed: false,
             banner: LoadingBanner::new(now),
+            prep: PrepBanner::new(),
         }
     }
 
@@ -1510,7 +1661,9 @@ impl Panel {
             }
             self.cost += began.elapsed();
         }
-        self.banner.draw(host, list, back, (width, height), format);
+        if !self.prep.draw(host, list, back, (width, height), format) {
+            self.banner.draw(host, list, back, (width, height), format);
+        }
     }
 }
 
@@ -1664,6 +1817,32 @@ mod tests {
             assert_eq!(packed.len(), pitch * height as usize);
             assert_eq!(&packed[0..4], &BORDER);
             assert!(packed[3] < 255 && packed[3] > 0, "expected semi-transparent HUD alpha");
+        }
+    }
+
+    #[test]
+    fn prep_banner_paints_cleanly() {
+        let snap = crate::pipeline::prep::PrepSnapshot {
+            state: crate::pipeline::prep::PrepState::Waiting,
+            made: 1_234,
+            total: 5_305,
+            pending: 4_071,
+            listing_done: true,
+            eta_secs: Some(12),
+            bg_enabled: true,
+            dxcache_mb: 748,
+            dxcache_capped: false,
+        };
+        let canvas = paint_prep_banner(&snap);
+        assert_eq!((canvas.w as u32, canvas.h as u32), (PREP_W, PREP_H));
+        let x0_720p = 1280u32.saturating_sub(PREP_W) / 2;
+        assert!(x0_720p > PANEL_POS + BASE_W, "prep banner x0={x0_720p} overlaps top-left panel");
+        for scale in [1u32, 2] {
+            let w = PREP_W * scale;
+            let h = PREP_H * scale;
+            let pitch = (w * 4).next_multiple_of(256) as usize;
+            let packed = canvas.pack_rgba(scale, pitch);
+            assert_eq!(packed.len(), pitch * h as usize);
         }
     }
 

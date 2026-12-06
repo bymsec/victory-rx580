@@ -296,6 +296,96 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
+/// Loads every pipeline in `known-pipelines.bin` whose 32-hex key is in `wanted`
+/// (from `early-pipelines.txt`), resolving each referenced shader container once
+/// from `known-shaders.bin`, and passes `(key, shaders, graphics)` to `on_entry`.
+/// Returning `false` from `on_entry` stops iteration early (e.g. AMD DxCache cap).
+pub(super) fn load_used(
+    dir: &Path,
+    wanted: &HashSet<String>,
+    mut on_entry: impl FnMut(&str, Vec<Arc<Shader>>, Option<Box<GraphicsState>>) -> bool,
+) -> (usize, usize) {
+    if wanted.is_empty() {
+        return (0, 0);
+    }
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    if places.is_empty() {
+        return (0, 0);
+    }
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
+        return (0, 0);
+    };
+    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+    if bytes.is_empty() {
+        return (0, 0);
+    }
+    let mut cached_shaders: HashMap<(u8, [u8; 32]), Arc<Shader>> = HashMap::new();
+    let mut loaded = 0usize;
+    let mut missing_shader = 0usize;
+    let mut at = 0usize;
+    while let Some(head) = bytes.get(at..at + 4) {
+        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let Some(entry) = bytes.get(at + 4..at + 4 + size) else { break };
+        at += 4 + size;
+        let Some(id) = entry.get(..16) else { continue };
+        let key: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        if !wanted.contains(&key) {
+            continue;
+        }
+        let Some((shaders, g)) = parse_cached(entry, &places, &mut file, &mut cached_shaders) else {
+            missing_shader += 1;
+            continue;
+        };
+        loaded += 1;
+        if !on_entry(&key, shaders, g) {
+            break;
+        }
+    }
+    (loaded, missing_shader)
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_cached(
+    entry: &[u8],
+    places: &HashMap<[u8; 32], (u8, u64, u32)>,
+    file: &mut std::fs::File,
+    cached: &mut HashMap<(u8, [u8; 32]), Arc<Shader>>,
+) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let mut rest = entry.get(16..)?;
+    let (&count, after) = rest.split_first()?;
+    rest = after;
+    let mut shaders = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let (head, after) = rest.split_first_chunk::<33>()?;
+        rest = after;
+        let stage_idx = head[0];
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&head[1..]);
+        let shader = if let Some(s) = cached.get(&(stage_idx, hash)) {
+            s.clone()
+        } else {
+            let stage = *STAGES.get(usize::from(stage_idx))?;
+            let &(_, offset, len) = places.get(&hash)?;
+            let mut raw = vec![0u8; len as usize];
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            file.read_exact(&mut raw).ok()?;
+            let s = super::shader(stage, &raw);
+            cached.insert((stage_idx, hash), s.clone());
+            s
+        };
+        shaders.push(shader);
+    }
+    let (&graphics, rest) = rest.split_first()?;
+    let g = match graphics {
+        0 => None,
+        _ => Some(Box::new(GraphicsState::get(rest)?)),
+    };
+    Some((shaders, g))
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],

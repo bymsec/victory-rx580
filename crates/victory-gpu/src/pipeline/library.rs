@@ -849,6 +849,12 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
+/// Returns a snapshot of all keys recorded in `early-pipelines.txt` (used pipelines
+/// from earlier runs), for boot-time precompilation.
+pub(crate) fn used_keys() -> HashSet<String> {
+    used().as_ref().cloned().unwrap_or_default()
+}
+
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
     let mut used = used();

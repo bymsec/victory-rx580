@@ -7656,7 +7656,7 @@ impl Host {
             let pp_pr = crate::prep_parts::start();
             // SAFETY: our swap chain; no other thread calls it until this
             // present is counted made ([`present_off_line`]).
-            let _ = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
+            let _ = unsafe { chain.Present(0, present_flags()) };
             crate::prep_parts::stop(crate::prep_parts::Part::WaitPresent, pp_pr);
             PRESENTS_MADE.fetch_add(1, Ordering::Release);
         }
@@ -12531,6 +12531,42 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// Whether the direct swap chain uses `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` +
+/// `DXGI_PRESENT_ALLOW_TEARING` (ported from `larp-gpu/src/host.rs`): presents
+/// at interval 0 reach the screen without waiting for the fixed refresh grid,
+/// enabling FreeSync/VRR and avoiding 60 Hz judder (`VICTORY_PRESENT_TEARING=0`
+/// disables). Set once when the direct swap chain is created.
+static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn present_tearing_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_PRESENT_TEARING")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
+    if TEARING.load(Ordering::Relaxed) {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
+
+fn present_flags() -> DXGI_PRESENT {
+    if TEARING.load(Ordering::Relaxed) {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    }
+}
+
 enum PresentOutput {
     Direct(IDXGISwapChain3),
     IgpuFg(crate::igpu_fg::IgpuBridge),
@@ -12622,6 +12658,10 @@ struct Meter {
     /// between two presents since the last title.
     prev_present: std::time::Instant,
     worst_gap_ms: f64,
+    /// Inter-present intervals (µs) accumulated for the 5 s frame-pacing line
+    /// (ported from `larp-gpu/src/host.rs` `Meter::intervals_line`).
+    presented: Option<std::time::Instant>,
+    intervals: Vec<u32>,
     /// The caption the window had, once read.
     #[allow(dead_code)]
     caption: Option<Vec<u16>>,
@@ -12661,6 +12701,8 @@ impl Meter {
             snap_epoch: 0,
             prev_present: now,
             worst_gap_ms: 0.0,
+            presented: None,
+            intervals: Vec::new(),
             caption: None,
         }
     }
@@ -12756,6 +12798,9 @@ impl Meter {
             let gap = now.duration_since(self.prev_present).as_secs_f64() * 1000.0;
             self.prev_present = now;
             self.worst_gap_ms = self.worst_gap_ms.max(gap);
+            if let Some(before) = self.presented.replace(now) {
+                self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            }
         }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -12781,9 +12826,12 @@ impl Meter {
         // 3 ms each second there (run ask-1), and 30 ms each 5 s (lane2-0).
         // Their counters are taken there, a moment after the frames counted.
         let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
-        if five {
+        let mut intervals = if five {
             self.logged = std::time::Instant::now();
-        }
+            std::mem::take(&mut self.intervals)
+        } else {
+            Vec::new()
+        };
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
         meter_lines(move || {
@@ -12885,6 +12933,28 @@ impl Meter {
             if !five {
                 return;
             }
+                if intervals.len() >= 2 {
+                    let over_100ms = intervals.iter().filter(|&&us| us > 100_000).count();
+                    let mut steps: Vec<u32> = intervals.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+                    intervals.sort_unstable();
+                    steps.sort_unstable();
+                    let at = |sorted: &[u32], share: f64| {
+                        f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
+                    };
+                    tracing::info!(
+                        "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th {:.1}, longest {:.1} (over 100 ms: {}); change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                        intervals.len(),
+                        at(&intervals, 0.0),
+                        at(&intervals, 0.5),
+                        at(&intervals, 0.95),
+                        at(&intervals, 0.99),
+                        at(&intervals, 1.0),
+                        over_100ms,
+                        at(&steps, 0.5),
+                        at(&steps, 0.95),
+                        at(&steps, 1.0),
+                    );
+                }
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -13239,7 +13309,7 @@ impl Host {
             settle_now(WHY_SYNC);
             let resized = match &mut p.output {
                 PresentOutput::Direct(sc) => unsafe {
-                    sc.ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    sc.ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
                         .map_err(|e| format!("{e}"))
                 },
                 PresentOutput::IgpuFg(fg) => fg.resize(self, width, height, format).map_err(|e| format!("{e}")),
@@ -13528,7 +13598,7 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             let pp_pr = crate::prep_parts::start();
             let status = match &p.output {
-                PresentOutput::Direct(sc) if !handed => sc.Present(0, DXGI_PRESENT(0)),
+                PresentOutput::Direct(sc) if !handed => sc.Present(0, present_flags()),
                 PresentOutput::Direct(_) => windows::Win32::Foundation::S_OK,
                 PresentOutput::IgpuFg(fg) => {
                     fg.pace_frame();
@@ -13566,6 +13636,28 @@ impl Host {
         // SAFETY: plain DXGI swap-chain creation for our window on the primary queue.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing_ok = if present_tearing_wanted() {
+                let mut tearing = windows::core::BOOL(0);
+                let asked = factory.cast::<IDXGIFactory5>().and_then(|f| {
+                    f.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        std::ptr::from_mut(&mut tearing).cast(),
+                        std::mem::size_of::<windows::core::BOOL>() as u32,
+                    )
+                });
+                asked.is_ok() && tearing.as_bool()
+            } else {
+                false
+            };
+            TEARING.store(tearing_ok, Ordering::Relaxed);
+            static TEARING_LOG: std::sync::Once = std::sync::Once::new();
+            TEARING_LOG.call_once(|| {
+                tracing::info!(
+                    tearing = tearing_ok,
+                    wanted = present_tearing_wanted(),
+                    "swap chain: present tearing mode (VICTORY_PRESENT_TEARING=0 disables)"
+                );
+            });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13577,6 +13669,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
             factory

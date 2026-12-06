@@ -597,6 +597,7 @@ fn skips_read() -> u32 {
             crate::host::read_live_mesh_batch(text);
             crate::compose::read_live(text);
             make::read_live_wait(text);
+            prep::read_live(text);
             crate::switch::read_live(text);
             crate::cores::live_updated();
             tracing::info!(shaders = all.len(), "draws and dispatches left out (VICTORY_SKIP_PIPELINES, VICTORY_SKIP_FILE)");
@@ -624,6 +625,19 @@ fn skips_read() -> u32 {
         }
     });
     SKIPS_READ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether any shader in `shaders` is permanently skipped (`%0` in skip list).
+/// Used by boot-time precompile so skipped RT/fog/killfx pipelines do not
+/// consume compile time or AMD `DxCache` space.
+#[cfg(windows)]
+pub(crate) fn any_shader_skipped_always(shaders: &[Arc<Shader>]) -> bool {
+    let _ = skips_read();
+    let skips = SKIPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(skips) = skips.as_ref() else {
+        return false;
+    };
+    shaders.iter().any(|s| skips.get(&s.hash) == Some(&0))
 }
 
 /// The shader of `p` that is left out, and one frame in how many it runs in
@@ -717,7 +731,12 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = {
+        // Trigger boot-time precompile of the used pipeline set once on the
+        // title's first pipeline creation (deduplicated via `make::shared`).
+        make::start_boot_warm();
+        make::shared(make::Pending::new(shaders.clone(), graphics))
+    };
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -916,7 +935,24 @@ mod library;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
+pub mod prep;
+#[cfg(windows)]
 pub(crate) mod samplers;
+
+/// Whether the boot/resumed pipeline preparation controller is currently
+/// holding title input (`prep::holding_input`).
+#[cfg(windows)]
+pub fn holding_input() -> bool {
+    prep::holding_input()
+}
+
+/// Requests skipping the current pipeline preparation wait (Enter / A),
+/// releasing title input while remaining pipelines keep compiling in the
+/// background.
+#[cfg(windows)]
+pub fn request_skip_prep() -> bool {
+    prep::request_skip()
+}
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
