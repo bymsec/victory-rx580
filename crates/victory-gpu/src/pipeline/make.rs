@@ -166,9 +166,15 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
         let listed = super::library::folder()
             .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
             .unwrap_or_default();
+        // v0.3.3.1 (12-08): `victory warm` writes "<key> hung for N s" when a
+        // compile outlasts its timeout on a busy machine. That is a slow
+        // compile, not a crash: CS_ScreenProbes_ActivateRays (39f0e9aeb156a61c)
+        // takes 2-3 min on Polaris, Prepare marked it, and the runs then left
+        // it out for good (dark rooms, black faces in v0.3.3). Only real
+        // crashes keep a pipeline out; a slow one is made in the background.
         listed
             .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter(|l| !l.trim_start().starts_with('#') && !l.contains(" hung for "))
             .filter_map(|l| l.split_whitespace().next())
             .map(str::to_owned)
             .collect()
