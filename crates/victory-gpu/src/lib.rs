@@ -159,6 +159,12 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 
+/// Active simulation frame-dt clamp in milliseconds (`@max_frame_dt` /
+/// `VICTORY_MAX_FRAME_DT_MS`; `0.0` = disabled, default OFF).
+pub fn max_frame_dt_ms() -> f32 {
+    frame::dt_clamp::max_ms()
+}
+
 /// The title crashed (unhandled): if it was its watchdog after a hung card,
 /// the hang guard names what the card stopped in before the process ends.
 #[cfg(windows)]
