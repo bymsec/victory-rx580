@@ -398,6 +398,18 @@ fn bundled_nvidia_layout_compatible(hash: &str, stage: &str, nvidia: bool, limit
     !nvidia || !bundled || (limit == (1 << 21) - 1 && raw == 1 << 21)
 }
 
+/// The bundled replacements were lifted from the RX 580's wave64 translations
+/// (`lane = flat & 63`, no `WaveSize`), so a GPU whose smallest wave is 32 lanes
+/// (RDNA, NVIDIA) can run them as wave32 and break them (12-08: RX 5600 XT
+/// striped picture). Such GPUs keep the translated shaders, which the emitter
+/// lowers to wave32. `min_wave == 0` (not queried yet) is allowed.
+/// `VICTORY_SHADER_REPLACE_ANY_WAVE=1` restores the old behaviour.
+fn wave64_host_ok(min_wave: u32) -> bool {
+    static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let any = *ANY.get_or_init(|| env_override("VICTORY_SHADER_REPLACE_ANY_WAVE").unwrap_or(false));
+    any || min_wave == 0 || min_wave >= 64
+}
+
 /// Returns the validated DXIL bytes ready for `CreateComputePipelineState` /
 /// `CreateGraphicsPipelineState` under the exact same host root signature.
 pub(crate) fn lookup(hash: &str, stage: &'static str, host: &HostShader) -> Option<&'static [u8]> {
@@ -406,6 +418,18 @@ pub(crate) fn lookup(hash: &str, stage: &'static str, host: &HostShader) -> Opti
         return None;
     }
     let file = files.get(&(hash.to_owned(), stage))?;
+    if !wave64_host_ok(victory_shader::emit::host_min_wave()) {
+        REFUSED.fetch_add(1, Relaxed);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                min_wave = victory_shader::emit::host_min_wave(),
+                "hand-written shaders refused: they were made from wave64 translations and this GPU can run \
+                 waves of 32 (RDNA / NVIDIA); the translated shaders are used (VICTORY_SHADER_REPLACE_ANY_WAVE=1 forces them)"
+            );
+        });
+        return None;
+    }
     if !bundled_nvidia_layout_compatible(
         hash,
         stage,

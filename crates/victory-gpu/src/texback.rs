@@ -92,7 +92,23 @@ pub(crate) fn wanted(resource: This) -> bool {
 /// JPEG of the same size was black: nothing had copied the drawn texels back.
 pub(crate) fn render_target_wanted(resource: This) -> bool {
     const PHOTO: (u64, u32, u32) = (960, 536, 28);
-    crate::resource::linear_render_target_kind(resource) == Some(PHOTO) && kinds().contains(&PHOTO)
+    let kind = crate::resource::linear_render_target_kind(resource);
+    if let Some(k) = kind {
+        note_linear_target(k);
+    }
+    kind == Some(PHOTO) && kinds().contains(&PHOTO)
+}
+
+/// 12-08 diagnostic: logs each new linear render target kind once, so a
+/// black phone photo at another output size shows the size the photo target
+/// really has (the 960x536 match came from one 720p reproduction).
+fn note_linear_target(k: (u64, u32, u32)) {
+    static SEEN: Mutex<Vec<(u64, u32, u32)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.contains(&k) {
+        seen.push(k);
+        tracing::info!(width = k.0, height = k.1, format = k.2, "linear render target kind seen (phone photo hunt)");
+    }
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
