@@ -1520,6 +1520,7 @@ fn create() -> windows::core::Result<Host> {
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Static samplers in the cache's order, before any pipeline has one.
         crate::pipeline::samplers::prime(&device);
+        crate::allocwatch::install(windows::core::Interface::as_raw(&device));
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);

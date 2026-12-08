@@ -55,6 +55,70 @@ pub(crate) fn value(desc: &D3D12_RESOURCE_DESC) -> Option<[f32; 4]> {
     }
 }
 
+/// `VICTORY_CLEAR2D=<hash>[,<hash>...]` and `VICTORY_CLEAR2D_VALUE=<v>`
+/// (0.0): skipped dispatches of these programs also clear the plain 2D
+/// float images they write, to `v` in colour and 1 in alpha. For the lamps'
+/// raymarched light gather (noisy at a few frames a second, ~100 ms on a
+/// Vega iGPU): skipped and cleared, rooms keep the sun and sky light only.
+pub(crate) fn value_for(name: &str, desc: &D3D12_RESOURCE_DESC) -> Option<[f32; 4]> {
+    if let Some(v) = value(desc) {
+        return Some(v);
+    }
+    value2d(name, desc)
+}
+
+/// Whether `name` is one of `VICTORY_CLEAR2D`'s programs.
+pub(crate) fn listed(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    list().0.iter().any(|h| name.contains(h.as_str()))
+}
+
+fn list() -> &'static (Vec<String>, f32) {
+    static LIST: OnceLock<(Vec<String>, f32)> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let hashes: Vec<String> = std::env::var("VICTORY_CLEAR2D")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let v = std::env::var("VICTORY_CLEAR2D_VALUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+        if !hashes.is_empty() {
+            tracing::info!(?hashes, v, "skipped dispatches of these programs clear their 2D images (VICTORY_CLEAR2D)");
+        }
+        (hashes, v)
+    })
+}
+
+/// `VICTORY_CLEAR2D_ALPHA` (1.0): the alpha the 2D images are cleared to.
+fn alpha2d() -> f32 {
+    static A: OnceLock<f32> = OnceLock::new();
+    *A.get_or_init(|| std::env::var("VICTORY_CLEAR2D_ALPHA").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1.0))
+}
+
+fn value2d(name: &str, desc: &D3D12_RESOURCE_DESC) -> Option<[f32; 4]> {
+    let (hashes, v) = list();
+    let name = name.to_ascii_lowercase();
+    if !hashes.iter().any(|h| name.contains(h.as_str())) {
+        return None;
+    }
+    let plain2d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1;
+    if !plain2d || (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0 {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R11G11B10_FLOAT
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R10G10B10A2_UNORM => Some([*v, *v, *v, alpha2d()]),
+        _ => None,
+    }
+}
+
 /// Whether `resource` was not cleared yet this frame (and is now counted).
 pub(crate) fn first_this_frame(resource: usize) -> bool {
     static SEEN: Mutex<(u64, Option<HashSet<usize>>)> = Mutex::new((u64::MAX, None));
