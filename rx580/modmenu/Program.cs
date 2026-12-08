@@ -398,8 +398,8 @@ class Menu : Form
         Def("1");
         L(bo, "ambient_fast", "Fast ambient light", "Faster ambient light pass on the card. 1 = on", 0f, 1f);
         Def("1");
-        L(bo, "half_shadow", "Half-rate shadow maps", "Some shadow maps update every other frame. 1 = faster, shadows may lag a little", 0f, 1f);
-        Def("1");
+        L(bo, "half_shadow", "Half-rate shadow maps", "Some shadow maps update every other frame. 1 = faster, but character shadows flicker", 0f, 1f);
+        Def("0");
         L(bo, "clamp_fits", "Indirect fast path", "Cheaper check before indirect draws. 1 = on", 0f, 1f);
         Def("1");
         L(bo, "residency_priority", "Video memory priority", "Tells Windows what to keep on the card first. 1 = on", 0f, 1f);
