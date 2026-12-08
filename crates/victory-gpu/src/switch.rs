@@ -182,10 +182,15 @@ pub(crate) enum LiveFlag {
     // smooth reflections (CS_TemporalResolve*_Opaque via execute_indirect) on
     // interior pixels (`VICTORY_FLOOR_GLOSS_FIX`, default ON).
     FloorGlossFix = 76,
+    // 12-08: prevent black/brown screen collapse when looking down / away from sun:
+    // upward-only jump in `mean()`, default floor 0.04 when `VICTORY_AMBIENT_FLOOR`
+    // is unset, NaN/Inf sanitization, and floor-guarded `top` clamp in `raise()`
+    // (`VICTORY_AMBIENT_SAFE`, default ON).
+    AmbientSafe = 77,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 77;
+const LIVE_COUNT: usize = 78;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -266,6 +271,7 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("residency_priority", LiveFlag::ResidencyPriority),
     ("trim_backoff", LiveFlag::TrimBackoff),
     ("floor_gloss_fix", LiveFlag::FloorGlossFix),
+    ("ambient_safe", LiveFlag::AmbientSafe),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.

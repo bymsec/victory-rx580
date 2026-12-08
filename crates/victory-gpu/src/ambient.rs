@@ -134,6 +134,20 @@ pub(crate) fn floor_gloss_fix_on() -> bool {
     crate::switch::live_or(crate::switch::LiveFlag::FloorGlossFix, env_on)
 }
 
+/// Live `@ambient_safe=0|1` / `VICTORY_AMBIENT_SAFE` (default ON):
+/// prevents black/brown screen collapse when looking down or away from the sun
+/// via upward-only jump in `mean()`, default floor `0.04` (when
+/// `VICTORY_AMBIENT_FLOOR` is unset), NaN/Inf guards, and floor-bounded `top`.
+pub(crate) fn ambient_safe_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_AMBIENT_SAFE") {
+        return on;
+    }
+    static ENV: OnceLock<bool> = OnceLock::new();
+    let env_on = *ENV.get_or_init(|| crate::switch::env_override("VICTORY_AMBIENT_SAFE").unwrap_or(true));
+    crate::switch::live_or(crate::switch::LiveFlag::AmbientSafe, env_on)
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
     Off,
@@ -198,17 +212,23 @@ fn air() -> f32 {
 }
 
 /// The least light around in estimate mode (`VICTORY_AMBIENT_FLOOR=<level>`;
-/// unset or 0: none). The estimate is taken from the screen, so looking at
-/// dark ground made the shade black ("day turns to night"); the constant
-/// cured that but put an even grey in every shade. With a floor the estimate
-/// keeps its colour and never goes under the level, tinted by the slow mean's
-/// colour (the sky's blue outdoors, the lamps' warmth inside).
-fn floor() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
-    })
+/// unset: `0.04` when `@ambient_safe=1` (default ON), `0.0` when `@ambient_safe=0`).
+/// The estimate is taken from the screen, so looking at dark ground made the
+/// shade black ("day turns to night"); the constant cured that but put an even
+/// grey in every shade. With a floor the estimate keeps its colour and never
+/// goes under the level, tinted by the slow mean's colour (the sky's blue
+/// outdoors, the lamps' warmth inside).
+fn floor(safe: bool) -> f32 {
+    static EXPLICIT: OnceLock<Option<f32>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FLOOR").ok()?;
+        let t = set.trim();
+        if t.is_empty() {
+            return None;
+        }
+        t.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+    });
+    explicit.unwrap_or(if safe { 0.04 } else { 0.0 })
 }
 
 /// How the slow mean of the light around follows the frames
@@ -321,6 +341,8 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+bool bad3(float3 v) { return any((asuint(v) & 0x7f800000u) == 0x7f800000u); }
+bool bad4(float4 v) { return any((asuint(v) & 0x7f800000u) == 0x7f800000u); }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -350,14 +372,18 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
+    bool safe_mode = (probe & 2u) != 0u;
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
+    if (safe_mode && bad4(was)) was = 0.0;
     float3 now = sum / CELLS;
-    // (`jump` > 0: a change of more than that factor either way is
-    // followed at once, as a new room is.)
+    if (safe_mode && bad3(now)) now = 0.0;
+    // (`jump` > 0: with `@ambient_safe=1`, upward-only jump so stepping into
+    // bright light snaps while looking down at dark ground decays smoothly;
+    // with `@ambient_safe=0`, symmetric jump as before.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
-    bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+    bool jumped = jump > 0.0 && (safe_mode ? (a > b * jump) : (max(a / b, b / a) > jump));
     // Its fourth part: seconds since the light around last jumped (from
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
@@ -471,6 +497,10 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    if ((probe & 2u) != 0u && bad3(c)) {
+        scattered[at] = 0.0;
+        return;
+    }
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -556,7 +586,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
         tint = dot(mean, LUMA) > 1e-5 ? clamp(tint, 0.6, 1.6) : float3(1.0, 0.98, 0.94);
         found = max(found, tint * least * open);
     }
+    bool safe_mode = (probe & 2u) != 0u;
+    if (safe_mode && bad3(found)) found = float3(1.0, 0.98, 0.94) * least * open;
     float3 was = unpack(light[p]);
+    if (safe_mode && bad3(was)) was = 0.0;
     // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     float left = dot(was, LUMA);
@@ -566,12 +599,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
-    float top = max(dot(found, LUMA) * bound, 1e-6);
+    float top = safe_mode
+        ? max(max(dot(found, LUMA), least) * bound, 1e-6)
+        : max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found);
+    if (safe_mode && bad3(written)) written = found;
     light[p] = pack(written);
-    if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
+    if ((probe & 1u) != 0u && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
         stats.InterlockedAdd(0, 1, ignored);
         stats.InterlockedAdd(4, uint(min(left, 1000.0) * 256.0), ignored);
@@ -612,6 +648,8 @@ RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
 RWStructuredBuffer<float2> interior_buf : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+bool bad3(float3 v) { return any((asuint(v) & 0x7f800000u) == 0x7f800000u); }
+bool bad4(float4 v) { return any((asuint(v) & 0x7f800000u) == 0x7f800000u); }
 
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
@@ -972,13 +1010,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
-    words[15] = floor().to_bits();
+    let safe = ambient_safe_on();
+    words[15] = floor(safe).to_bits();
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
-    words[11] = u32::from(crate::lightprobe::on());
+    words[11] = u32::from(crate::lightprobe::on()) | (u32::from(safe) << 1);
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
