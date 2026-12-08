@@ -14441,7 +14441,7 @@ impl Host {
             None
         };
         if allow_primary && overlay.is_some() && planes.is_none() {
-            static WARNED: AtomicU64 = AtomicU64::new(0);
+            static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = WARNED.fetch_add(1, Ordering::Relaxed);
             if n < 8 || n % 600 == 0 {
                 let od = over_desc.as_ref().unwrap();
@@ -14726,7 +14726,7 @@ impl Host {
                             match crate::compose::OverlayBlit::new(self, format) {
                                 Ok(b) => p.overlay_blit = Some(b),
                                 Err(err) => {
-                                    static ERR_WARN: AtomicU64 = AtomicU64::new(0);
+                                    static ERR_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                                     let n = ERR_WARN.fetch_add(1, Ordering::Relaxed);
                                     if n < 4 || n % 600 == 0 {
                                         tracing::warn!(%err, format = format.0, "UI overlay fallback painter not made");
@@ -14772,7 +14772,7 @@ impl Host {
                                     }
                                 }
                                 Err(err) => {
-                                    static REC_WARN: AtomicU64 = AtomicU64::new(0);
+                                    static REC_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                                     let n = REC_WARN.fetch_add(1, Ordering::Relaxed);
                                     if n < 4 || n % 600 == 0 {
                                         tracing::warn!(%err, "UI overlay fallback record failed");
@@ -14786,7 +14786,7 @@ impl Host {
                             )]);
                         }
                     } else {
-                        static UNSUP_WARN: AtomicU64 = AtomicU64::new(0);
+                        static UNSUP_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = UNSUP_WARN.fetch_add(1, Ordering::Relaxed);
                         if n < 4 || n % 600 == 0 {
                             tracing::warn!(
