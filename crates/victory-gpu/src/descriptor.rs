@@ -1107,6 +1107,25 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Flushes deferred typed null descriptors whose retiring GPU submissions have
+/// finished (`descriptor/host.rs`).
+#[cfg(windows)]
+pub(crate) fn flush_deferred_nulls() {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return;
+    };
+    let finished = crate::host::submissions().1;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.flush_deferred_nulls(finished);
+        }
+    }
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
