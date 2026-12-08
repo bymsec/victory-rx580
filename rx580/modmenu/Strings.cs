@@ -245,6 +245,14 @@ static class Loc
         ["Smoother color grading. 1 = on"] = "Плавніша колірна корекція. 1 = увімк.",
         ["Memory trim backoff"] = "Пауза очищення пам'яті",
         ["Stops useless memory trims when the PC is full. 1 = on"] = "Зупиняє марне очищення пам'яті, коли ПК заповнений. 1 = увімк.",
+        ["Indoor shine fix"] = "Виправлення блиску в приміщеннях",
+        ["Stops wet-looking floors and glowing eyes indoors. 1 = on"] = "Прибирає мокру на вигляд підлогу й світлі очі в приміщеннях. 1 = увімк.",
+        ["Dark screen guard"] = "Захист від темного екрана",
+        ["Stops the screen going black or brown when looking down. 1 = on"] = "Не дає екрану ставати чорним або коричневим, коли дивишся вниз. 1 = увімк.",
+        ["Menu draw fallback"] = "Запасне малювання меню",
+        ["Draws the menu on the picture if its own layer fails (grey screen, no pause menu). 1 = on"] = "Малює меню поверх зображення, якщо його шар не працює (сірий екран, немає меню паузи). 1 = увімк.",
+        ["Boat physics cap (ms)"] = "Обмеження фізики човнів (мс)",
+        ["Boats jumping at low fps? Caps game time per frame. 0 = off; under 30 fps the game runs slower"] = "Човни стрибають при низькому fps? Обмежує ігровий час на кадр. 0 = вимк.; нижче 30 fps гра йде повільніше",
     };
 
     // Simplified Chinese: [en] => zh (12-05, v0.3.1). Same key set as Ru; missing keys stay English.
@@ -472,6 +480,14 @@ static class Loc
         ["Smoother color grading. 1 = on"] = "更平滑的调色。1 = 开",
         ["Memory trim backoff"] = "内存修剪退避",
         ["Stops useless memory trims when the PC is full. 1 = on"] = "电脑内存已满时停止无用的内存修剪。1 = 开",
+        ["Indoor shine fix"] = "室内反光修复",
+        ["Stops wet-looking floors and glowing eyes indoors. 1 = on"] = "修复室内地面像湿的一样和眼睛发光。1 = 开",
+        ["Dark screen guard"] = "黑屏保护",
+        ["Stops the screen going black or brown when looking down. 1 = on"] = "防止向下看时画面变黑或变棕。1 = 开",
+        ["Menu draw fallback"] = "菜单绘制备用方案",
+        ["Draws the menu on the picture if its own layer fails (grey screen, no pause menu). 1 = on"] = "菜单图层失效时直接把菜单画在画面上（灰屏、没有暂停菜单）。1 = 开",
+        ["Boat physics cap (ms)"] = "船只物理上限（毫秒）",
+        ["Boats jumping at low fps? Caps game time per frame. 0 = off; under 30 fps the game runs slower"] = "低帧率时船只乱跳？限制每帧的游戏时间。0 = 关；低于 30 fps 时游戏会变慢",
     };
 
     // Russian: [en] => ru. Same key set as Uk; missing keys stay English.
@@ -699,6 +715,14 @@ static class Loc
         ["Smoother color grading. 1 = on"] = "Более плавная цветокоррекция. 1 = вкл",
         ["Memory trim backoff"] = "Пауза очистки памяти",
         ["Stops useless memory trims when the PC is full. 1 = on"] = "Останавливает бесполезную очистку памяти, когда ПК заполнен. 1 = вкл",
+        ["Indoor shine fix"] = "Исправление блеска в помещениях",
+        ["Stops wet-looking floors and glowing eyes indoors. 1 = on"] = "Убирает мокрый на вид пол и светящиеся глаза в помещениях. 1 = вкл",
+        ["Dark screen guard"] = "Защита от тёмного экрана",
+        ["Stops the screen going black or brown when looking down. 1 = on"] = "Не даёт экрану становиться чёрным или коричневым при взгляде вниз. 1 = вкл",
+        ["Menu draw fallback"] = "Запасная отрисовка меню",
+        ["Draws the menu on the picture if its own layer fails (grey screen, no pause menu). 1 = on"] = "Рисует меню поверх картинки, если его слой не работает (серый экран, нет меню паузы). 1 = вкл",
+        ["Boat physics cap (ms)"] = "Ограничение физики лодок (мс)",
+        ["Boats jumping at low fps? Caps game time per frame. 0 = off; under 30 fps the game runs slower"] = "Лодки прыгают при низком fps? Ограничивает игровое время на кадр. 0 = выкл; ниже 30 fps игра идёт медленнее",
     };
 
     // One entry per string: [en] => (tr, pt-BR, fr, ar).
@@ -1041,6 +1065,14 @@ static class Loc
         ["Smoother color grading. 1 = on"] = ("Daha yumuşak renk ayarı. 1 = açık", "Correção de cor mais suave. 1 = ligado", "Étalonnage des couleurs plus doux. 1 = activé", "تدرج ألوان أنعم. 1 = تشغيل"),
         ["Memory trim backoff"] = ("Bellek temizleme beklemesi", "Pausa na limpeza de memória", "Pause du nettoyage mémoire", "تأجيل تقليص الذاكرة"),
         ["Stops useless memory trims when the PC is full. 1 = on"] = ("Bilgisayarın belleği doluyken işe yaramayan bellek temizlemeyi durdurur. 1 = açık", "Para limpezas de memória inúteis quando o PC está cheio. 1 = ligado", "Arrête les nettoyages mémoire inutiles quand le PC est plein. 1 = activé", "يوقف تقليص الذاكرة غير المفيد عندما تمتلئ ذاكرة الجهاز. 1 = تشغيل"),
+        ["Indoor shine fix"] = ("İç mekân parlama düzeltmesi", "Correção de brilho interno", "Correction des reflets intérieurs", "إصلاح اللمعان الداخلي"),
+        ["Stops wet-looking floors and glowing eyes indoors. 1 = on"] = ("İç mekânda ıslak görünen zemini ve parlayan gözleri düzeltir. 1 = açık", "Corrige pisos com aparência molhada e olhos brilhando em interiores. 1 = ligado", "Corrige les sols qui semblent mouillés et les yeux lumineux en intérieur. 1 = activé", "يمنع الأرضيات التي تبدو مبللة والعيون المتوهجة في الأماكن المغلقة. 1 = تشغيل"),
+        ["Dark screen guard"] = ("Kararan ekran koruması", "Proteção contra tela escura", "Protection écran sombre", "حماية من الشاشة المظلمة"),
+        ["Stops the screen going black or brown when looking down. 1 = on"] = ("Aşağı bakınca ekranın kararmasını veya kahverengileşmesini önler. 1 = açık", "Impede a tela de ficar preta ou marrom ao olhar para baixo. 1 = ligado", "Empêche l'écran de devenir noir ou brun en regardant vers le bas. 1 = activé", "يمنع الشاشة من أن تصبح سوداء أو بنية عند النظر للأسفل. 1 = تشغيل"),
+        ["Menu draw fallback"] = ("Menü çizim yedeği", "Desenho alternativo do menu", "Affichage de secours du menu", "رسم احتياطي للقائمة"),
+        ["Draws the menu on the picture if its own layer fails (grey screen, no pause menu). 1 = on"] = ("Menünün kendi katmanı çalışmazsa menüyü görüntünün üstüne çizer (gri ekran, pause menüsü yok). 1 = açık", "Desenha o menu sobre a imagem se a camada dele falhar (tela cinza, sem menu de pausa). 1 = ligado", "Dessine le menu sur l'image si son calque échoue (écran gris, pas de menu pause). 1 = activé", "يرسم القائمة فوق الصورة إذا فشلت طبقتها (شاشة رمادية، لا توجد قائمة إيقاف). 1 = تشغيل"),
+        ["Boat physics cap (ms)"] = ("Tekne fiziği sınırı (ms)", "Limite da física de barcos (ms)", "Limite physique des bateaux (ms)", "حد فيزياء القوارب (مللي ثانية)"),
+        ["Boats jumping at low fps? Caps game time per frame. 0 = off; under 30 fps the game runs slower"] = ("Düşük fps'te tekneler zıplıyor mu? Kare başına oyun zamanını sınırlar. 0 = kapalı; 30 fps altında oyun yavaşlar", "Barcos pulando com fps baixo? Limita o tempo de jogo por quadro. 0 = desligado; abaixo de 30 fps o jogo fica mais lento", "Les bateaux sautent à fps bas ? Limite le temps de jeu par image. 0 = désactivé ; sous 30 fps le jeu ralentit", "هل تقفز القوارب عند انخفاض الإطارات؟ يحد من وقت اللعبة لكل إطار. 0 = إيقاف؛ تحت 30 إطارًا تصبح اللعبة أبطأ"),
     };
 
     public static string Normalize(string code)

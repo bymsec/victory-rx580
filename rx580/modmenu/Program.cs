@@ -410,6 +410,14 @@ class Menu : Form
         Def("1");
         L(bo, "trim_backoff", "Memory trim backoff", "Stops useless memory trims when the PC is full. 1 = on", 0f, 1f);
         Def("1");
+        L(bo, "floor_gloss_fix", "Indoor shine fix", "Stops wet-looking floors and glowing eyes indoors. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "ambient_safe", "Dark screen guard", "Stops the screen going black or brown when looking down. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "ui_plane_fallback", "Menu draw fallback", "Draws the menu on the picture if its own layer fails (grey screen, no pause menu). 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "max_frame_dt", "Boat physics cap (ms)", "Boats jumping at low fps? Caps game time per frame. 0 = off; under 30 fps the game runs slower", 0f, 33f, 50f);
+        Def("0");
         const string fl = "POP";
         G(fl, "hzbcpu", "CPU occluder image", "Objects vanishing? Stand still, turn this off: back = found it");
         G(fl, "hzb", "Occlusion map (all)", "Test only: off makes skin dark and patchy. Turn it back on after the test");
