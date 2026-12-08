@@ -34,6 +34,15 @@ use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
 
+/// Physical pages as a committed section (`VICTORY_XMEM_COMMIT=1`, and
+/// always under Wine): the GPU side can then open it as a host heap and
+/// shaders read the title's pages themselves, as on the console.
+pub(crate) fn sec_commit() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| on_wine() || std::env::var_os("VICTORY_XMEM_COMMIT").is_some_and(|v| v == "1"));
+    *ON
+}
+
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
@@ -796,7 +805,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
                 // touched, and committing a reserved one page by page costs a
                 // wineserver request each that scans every range committed so
                 // far: commit it whole there.
-                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                PAGE_READWRITE | if sec_commit() { SEC_COMMIT } else { SEC_RESERVE },
                 (size as u64 >> 32) as u32,
                 size as u32,
                 std::ptr::null(),
@@ -826,7 +835,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     for section in &sections {
-        victory_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+        victory_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, sec_commit());
     }
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1999,7 +2008,7 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
+    if sec_commit() {
         return true; // sections are committed whole there
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
