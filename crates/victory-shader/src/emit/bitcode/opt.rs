@@ -719,6 +719,7 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
+            Op::Call(_, _) if self.is_pure_load(i) => Effect::Pure,
             Op::Call(f, _) => effects[*f as usize],
         }
     }

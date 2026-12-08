@@ -225,7 +225,8 @@ pub(crate) extern "system" fn wait(
 }
 
 /// A frame limit set while the title runs: the line `@fpscap=<fps>` of the
-/// file `VICTORY_SKIP_FILE` names (10 to 120; 0 or none: no limit of ours,
+/// file `VICTORY_SKIP_FILE` names (10 to 240 since 12-07 for the menu's 60 /
+/// 90 / 144 steps; 0 or none: no limit of ours,
 /// the title's own interval as before). Frames then begin no closer together
 /// than one over that rate, so a card that swings between 25 and 40 shows an
 /// even 30.
@@ -241,7 +242,7 @@ pub(crate) mod cap {
     pub(crate) fn parse(text: &str) -> u32 {
         text.lines()
             .find_map(|l| l.trim().strip_prefix("@fpscap=")?.trim().parse::<f32>().ok())
-            .filter(|f| f.is_finite() && (10.0..=120.0).contains(f))
+            .filter(|f| f.is_finite() && (10.0..=240.0).contains(f))
             .map_or(0, |f| f.round() as u32)
     }
 

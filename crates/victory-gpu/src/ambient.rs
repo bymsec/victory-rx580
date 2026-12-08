@@ -350,6 +350,52 @@ void gather(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef GATHER_FAST
+#define GATHER_TILE 64
+groupshared float4 sh_pos[GATHER_TILE];
+groupshared float3 sh_lit[GATHER_TILE];
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void gather_fast(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    float2 size = float2(width, height);
+    bool valid = (at.x < PX && at.y < PY);
+    uint2 safe_at = min(at.xy, uint2(PX - 1, PY - 1));
+    float3 p = seen(int2((float2(safe_at) + 0.5) * size / float2(PX, PY)), size);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_q = 0.25 * r2;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    for (uint base = 0; base < CELLS; base += GATHER_TILE) {
+        sh_pos[gi] = cells[CELLS + 1 + base + gi];
+        sh_lit[gi] = cells[base + gi].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint k = 0; k < GATHER_TILE; k++) {
+            float4 c = sh_pos[k];
+            float3 L = sh_lit[k];
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w * rcp(dd + r2);
+            float3 wdir = d * (w * rsqrt(dd + r2_q));
+            whole += w;
+            toward += wdir;
+            light += w * L;
+            red += L.r * wdir;
+            green += L.g * wdir;
+            blue += L.b * wdir;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!valid) return;
+    float inv_w = rcp(max(whole, 1e-6));
+    light *= inv_w;
+    toward *= inv_w;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red * inv_w - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_w - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_w - light.b * toward, light.b);
+}
+#endif
+
 #ifdef AIR
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
@@ -491,6 +537,7 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    gather_fast: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     cells: ID3D12Resource,
@@ -523,6 +570,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let gather_fast = pipeline("GATHER_FAST", s!("gather_fast"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
@@ -532,6 +580,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        gather_fast,
         raise,
         air,
         cells: made(CELL_BYTES)?,
@@ -560,9 +609,37 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
     pass().map(|p| (p.stats.clone(), p.cells.clone()))
 }
 
+/// Live `@ambient_fast=0|1` / `VICTORY_AMBIENT_FAST=1` (default OFF):
+/// selects Wave64 `[numthreads(8,8,1)]` + `groupshared` LDS tiled `gather_fast`
+/// and targeted buffer UAV barriers inside [`after`].
+pub(crate) fn ambient_fast_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_AMBIENT_FAST") {
+        return on;
+    }
+    static ENV: OnceLock<bool> = OnceLock::new();
+    let env_on = *ENV.get_or_init(|| crate::switch::on("VICTORY_AMBIENT_FAST"));
+    crate::switch::live_or(crate::switch::LiveFlag::AmbientFast, env_on)
+}
+
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
+    unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+fn uav_barrier_for(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource) {
+    // SAFETY: borrowed COM pointer kept alive by caller (`list.keep(res)`).
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(res) },
+            }),
+        },
+    };
+    // SAFETY: open list with live UAV buffer `res`.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
@@ -628,11 +705,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     let l = &list.list;
+    let fast = ambient_fast_on();
+    #[cfg(feature = "diagnostics")]
+    list.note_timing(|| format!("ambient_standin {role:?}"));
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
@@ -640,24 +719,61 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
-            l.SetPipelineState(pso);
-            l.Dispatch(x, y, z);
-            uav_barrier(l);
-        };
-        match role {
-            Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
-                KEPT.store(true, Ordering::Relaxed);
-            }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            Role::Resolve => {
-                if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+        if fast {
+            match role {
+                Role::Radiance => {
+                    uav_barrier(l);
+                    l.SetPipelineState(&pass.keep);
+                    l.Dispatch(8, 9, 1);
+                    uav_barrier_for(l, &pass.cells);
+                    l.SetPipelineState(&pass.mean);
+                    l.Dispatch(1, 1, 1);
+                    KEPT.store(true, Ordering::Relaxed);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                Role::Air => {
+                    uav_barrier(l);
+                    l.SetPipelineState(&pass.air);
+                    l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                    uav_barrier(l);
+                }
+                Role::Resolve => {
+                    if constant == 0.0 {
+                        // `place` and `gather_fast` only read depth SRV + internal `cells`
+                        // and write internal `cells`/`points`, so they can overlap with the
+                        // title's `34fb51b8` dispatch before one sync prior to `raise`.
+                        l.SetPipelineState(&pass.place);
+                        l.Dispatch(8, 9, 1);
+                        uav_barrier_for(l, &pass.cells);
+                        l.SetPipelineState(&pass.gather_fast);
+                        l.Dispatch(20, 12, 1);
+                    }
+                    uav_barrier(l);
+                    l.SetPipelineState(&pass.raise);
+                    l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    uav_barrier(l);
+                }
+            }
+        } else {
+            uav_barrier(l);
+            let run = |pso: &ID3D12PipelineState, x, y, z| {
+                l.SetPipelineState(pso);
+                l.Dispatch(x, y, z);
+                uav_barrier(l);
+            };
+            match role {
+                Role::Radiance => {
+                    run(&pass.keep, 8, 9, 1);
+                    run(&pass.mean, 1, 1, 1);
+                    KEPT.store(true, Ordering::Relaxed);
+                }
+                Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+                Role::Resolve => {
+                    if constant == 0.0 {
+                        run(&pass.place, 8, 9, 1);
+                        run(&pass.gather, 20, 45, 1);
+                    }
+                    run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
         }
     }
@@ -693,5 +809,258 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    /// Runs both `gather` (baseline 16-thread) and `gather_fast` (Wave64 + LDS)
+    /// on the real hardware adapter with D3D12 Debug Layer enabled, verifying
+    /// numerical equivalence (< 1e-4 max diff across all 160x90x12 floats) and
+    /// measuring hardware GPU speedup via timestamp queries.
+    #[test]
+    fn gather_fast_matches_baseline_on_hardware_gpu() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let _turn = crate::indirect::tests::warp_turn();
+        // SAFETY: self-contained hardware GPU test with D3D12 Debug Layer.
+        unsafe {
+            let mut dbg: Option<ID3D12Debug> = None;
+            let _ = D3D12GetDebugInterface(&mut dbg);
+            if let Some(d) = dbg {
+                d.EnableDebugLayer();
+            }
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+                return;
+            };
+            let Ok(adapter) = factory.EnumAdapters(0) else {
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let info_queue: Option<ID3D12InfoQueue> = device.cast().ok();
+            if let Some(iq) = &info_queue {
+                iq.ClearStoredMessages();
+            }
+            let make_buf = |bytes: u64, heap_ty: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS| -> Option<ID3D12Resource> {
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap_ty, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut r = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).ok()?;
+                r
+            };
+            let pass = make(&device, |bytes| {
+                make_buf(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            })
+            .expect("ambient pass compiles");
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("queue");
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+
+            // Create a 640x360 R32_FLOAT depth texture + SRV/UAV descriptor heap.
+            let tex_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let depth_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 640,
+                Height: 360,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let mut depth_tex: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&tex_heap, D3D12_HEAP_FLAG_NONE, &depth_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut depth_tex)
+                .expect("depth tex");
+            let depth_tex = depth_tex.unwrap();
+
+            let srv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("srv heap");
+            let inc = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu0 = srv_heap.GetCPUDescriptorHandleForHeapStart();
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            };
+            device.CreateShaderResourceView(&depth_tex, Some(&srv_desc), cpu0);
+            let dummy_uav_buf = make_buf(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).unwrap();
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: 64, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(
+                &dummy_uav_buf,
+                None,
+                Some(&uav_desc),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + inc },
+            );
+
+            // Populate deterministic non-trivial cell radiance & 3D positions in an UPLOAD buffer.
+            let cells_up = make_buf(CELL_BYTES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE).unwrap();
+            let mut ptr = std::ptr::null_mut();
+            cells_up.Map(0, None, Some(&mut ptr)).expect("map cells_up");
+            let f4 = std::slice::from_raw_parts_mut(ptr.cast::<[f32; 4]>(), (2 * CELLS + 1) as usize);
+            for i in 0..CELLS as usize {
+                let x = (i % 64) as f32 / 64.0;
+                let y = (i / 64) as f32 / 36.0;
+                f4[i] = [0.2 + 0.8 * x, 0.3 + 0.5 * y, 0.1 + 0.9 * (1.0 - x), 1.0];
+                let z = 2.0 + 18.0 * ((i * 37 % 101) as f32 / 100.0);
+                f4[CELLS as usize + 1 + i] = [(x - 0.5) * 10.0, (y - 0.5) * 6.0, z, z * z];
+            }
+            cells_up.Unmap(0, None);
+
+            let out_base = make_buf(POINT_BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).unwrap();
+            let out_fast = make_buf(POINT_BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).unwrap();
+            let rb_base = make_buf(POINT_BYTES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE).unwrap();
+            let rb_fast = make_buf(POINT_BYTES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE).unwrap();
+
+            let mut qheap: Option<ID3D12QueryHeap> = None;
+            device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 4, NodeMask: 0 },
+                &mut qheap,
+            ).expect("qheap");
+            let qheap = qheap.unwrap();
+            let qrb = make_buf(32, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE).unwrap();
+
+            let mut words = [0u32; 16];
+            words[4] = 0.1f32.to_bits();
+            words[5] = 0.45f32.to_bits();
+            words[6] = 640;
+            words[7] = 360;
+
+            list.CopyBufferRegion(&pass.cells, 0, &cells_up, 0, CELL_BYTES);
+            list.ResourceBarrier(&[crate::host::transition(
+                &pass.cells,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
+            let gpu0 = srv_heap.GetGPUDescriptorHandleForHeapStart();
+            list.SetComputeRootSignature(&pass.root);
+            list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu0);
+            list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + inc as u64 });
+            list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+
+            // Run baseline gather (warm up GPU clock first, then measure cleanly)
+            list.SetComputeRootUnorderedAccessView(4, out_base.GetGPUVirtualAddress());
+            list.SetPipelineState(&pass.gather);
+            list.Dispatch(20, 45, 1);
+            uav_barrier(&list);
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            list.Dispatch(20, 45, 1);
+            uav_barrier(&list);
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+
+            // Run Wave64 + LDS gather_fast
+            list.SetComputeRootUnorderedAccessView(4, out_fast.GetGPUVirtualAddress());
+            list.SetPipelineState(&pass.gather_fast);
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+            list.Dispatch(20, 12, 1);
+            uav_barrier(&list);
+            list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+
+            list.ResourceBarrier(&[
+                crate::host::transition(&out_base, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                crate::host::transition(&out_fast, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.CopyBufferRegion(&rb_base, 0, &out_base, 0, POINT_BYTES);
+            list.CopyBufferRegion(&rb_fast, 0, &out_fast, 0, POINT_BYTES);
+            list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, &qrb, 0);
+            list.Close().expect("close");
+
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let ev = CreateEventW(None, false, false, None).expect("ev");
+            queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, ev).expect("wait");
+            WaitForSingleObject(ev, INFINITE);
+
+            let freq = queue.GetTimestampFrequency().unwrap_or(1) as f64;
+            let mut qptr = std::ptr::null_mut();
+            qrb.Map(0, None, Some(&mut qptr)).expect("map qrb");
+            let ts = std::slice::from_raw_parts(qptr.cast::<u64>(), 4);
+            let base_ms = ts[1].saturating_sub(ts[0]) as f64 * 1e3 / freq;
+            let fast_ms = ts[3].saturating_sub(ts[2]) as f64 * 1e3 / freq;
+            qrb.Unmap(0, None);
+
+            let mut p0 = std::ptr::null_mut();
+            let mut p1 = std::ptr::null_mut();
+            rb_base.Map(0, None, Some(&mut p0)).expect("map rb_base");
+            rb_fast.Map(0, None, Some(&mut p1)).expect("map rb_fast");
+            let n = (POINT_BYTES / 4) as usize;
+            let a = std::slice::from_raw_parts(p0.cast::<f32>(), n);
+            let b = std::slice::from_raw_parts(p1.cast::<f32>(), n);
+            let mut max_diff = 0.0f32;
+            let mut non_zero = 0usize;
+            for i in 0..n {
+                assert!(a[i].is_finite() && b[i].is_finite(), "non-finite at {i}");
+                if a[i].abs() > 1e-6 {
+                    non_zero += 1;
+                }
+                max_diff = max_diff.max((a[i] - b[i]).abs());
+            }
+            rb_base.Unmap(0, None);
+            rb_fast.Unmap(0, None);
+            eprintln!("RX 580 ambient gather benchmark: baseline={base_ms:.3} ms, gather_fast(Wave64+LDS)={fast_ms:.3} ms, speedup={:.2}x, max_diff={max_diff:.2e}, non_zero={non_zero}/{n}", base_ms / fast_ms.max(1e-6));
+            assert!(non_zero > n / 2, "expected non-trivial output");
+            assert!(max_diff < 1e-4, "gather_fast diverged from baseline: max_diff={max_diff}");
+
+            if let Some(iq) = &info_queue {
+                let mut errors = 0u64;
+                for i in 0..iq.GetNumStoredMessages() {
+                    let mut len = 0usize;
+                    let _ = iq.GetMessage(i, None, &mut len);
+                    if len > 0 {
+                        let mut mem = vec![0u8; len];
+                        let msg = mem.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if iq.GetMessage(i, Some(msg), &mut len).is_ok() {
+                            let sev = (*msg).Severity;
+                            if sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION {
+                                errors += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(errors, 0, "D3D12 Debug Layer reported errors in ambient gather_fast test");
+            }
+        }
     }
 }

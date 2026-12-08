@@ -501,6 +501,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipelines a draw or dispatch is waiting on (not the background ones).
+#[cfg(windows)]
+pub(crate) fn wanted() -> u64 {
+    make::wanted()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

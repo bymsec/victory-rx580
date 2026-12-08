@@ -1624,27 +1624,27 @@ pub(crate) static COMPACTED: [std::sync::atomic::AtomicU64; 2] = [const { std::s
 /// `VICTORY_TEXTURE_COMPACT=1`: on (default OFF until A/B'd).
 /// Ported from `cool_fox` `78ceb765`.
 #[cfg(windows)]
-pub(crate) fn compact() {
+pub(crate) fn compact() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const MOVED: u64 = 24 << 20;
     const AT_A_TIME: u64 = 128 << 20;
     const WORTH_IT: u64 = 192 << 20;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COMPACT").is_some_and(|v| v == "1")) {
-        return;
+        return false;
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
     if now < NEXT.load(Relaxed) {
-        return;
+        return false;
     }
     NEXT.store(now + 500, Relaxed);
     let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) else {
-        return;
+        return false;
     };
     if used <= budget {
         crate::pool::drain_stop();
-        return;
+        return false;
     }
     let placed: Vec<(u64, [u32; 14], usize)> = placed_textures_map()
         .read()
@@ -1680,7 +1680,7 @@ pub(crate) fn compact() {
     };
     let blocks = crate::pool::drain_blocks(AT_A_TIME, WORTH_IT, &pinned);
     if blocks.is_empty() {
-        return;
+        return false;
     }
     let mut moved = 0u64;
     for (address, desc, at) in placed {
@@ -1713,6 +1713,7 @@ pub(crate) fn compact() {
             crate::descriptor::host::moved(address as usize, len as usize);
         }
     }
+    moved > 0
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2642,12 +2643,12 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
-pub(crate) fn let_go_idle() {
+pub(crate) fn let_go_idle() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
-        return;
+        return false;
     }
     // Copies replaced by ones with more levels, as any let go.
     {
@@ -2846,6 +2847,7 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            crate::descriptor::host::bump_resource_views(at);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2873,6 +2875,7 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+    went > 0
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -3865,6 +3868,26 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
+/// Whether `desc` is a linear 2D texture with one mip, one slice and no
+/// MSAA: the form of the phone camera's photo target.
+fn is_linear_render_target(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    const LINEAR: u32 = 0x100;
+    desc.dimension == TEXTURE_2D
+        && desc.layout == LINEAR
+        && desc.sample_count == 1
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels == 1
+}
+
+/// The kind of a linear 2D texture with one mip, one slice and no MSAA: the
+/// form of the phone camera's photo target.
+#[cfg(windows)]
+pub(crate) fn linear_render_target_kind(this: This) -> Option<(u64, u32, u32)> {
+    let (_, desc) = texture_memory(this)?;
+    is_linear_render_target(&desc).then_some((desc.width, desc.height, desc.format))
+}
+
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
 /// a buffer or a texture with planes.
@@ -4350,6 +4373,38 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[test]
+    fn only_the_phone_photo_shape_is_a_linear_render_target() {
+        let photo = ResourceDesc {
+            width: 960,
+            height: 536,
+            format: 28,
+            layout: 0x100,
+            ..texture(960, 536, 28, 1)
+        };
+        assert!(is_linear_render_target(&photo));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            layout: 0,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            mip_levels: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            sample_count: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            depth_or_array_size: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            dimension: BUFFER,
+            ..photo
+        }));
     }
 
     fn heap(size: u64) -> This {

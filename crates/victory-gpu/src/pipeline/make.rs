@@ -61,6 +61,8 @@ pub(crate) struct Pending {
     was_slow: AtomicBool,
     /// Part of the boot-time used-set preparation batch (`super::prep`).
     in_prep: AtomicBool,
+    /// Counted in [`WANTED`]: a draw or dispatch asked for it before it was made.
+    wanted: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -91,6 +93,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             in_prep: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -137,6 +140,7 @@ impl Pending {
             };
             let _ = self.made.set(made);
         }
+        wanted_done(self);
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -347,6 +351,7 @@ fn lost(slot: usize) {
     }
     let _ = p.made.set(None);
     finish_prep(&p);
+    wanted_done(&p);
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         queue.slow_now = queue.slow_now.saturating_sub(1);
@@ -661,6 +666,37 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Pipelines a draw or dispatch has asked for that are not made yet: the
+/// only ones the picture waits on. [`WAITING`] also holds the background
+/// guesses (early and slow lists) no draw has asked for; on the RX 580 a few
+/// hundred slow ones stay there for an hour at the lowest priority, which kept
+/// the in-game "shaders loading" banner up forever with nothing missing.
+static WANTED: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines the picture is waiting on right now (see [`WANTED`]).
+pub(crate) fn wanted() -> u64 {
+    WANTED.load(Ordering::Relaxed)
+}
+
+fn note_wanted(p: &Pending) {
+    if p.made.get().is_some() || p.wanted.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    WANTED.fetch_add(1, Ordering::SeqCst);
+    // Made between the check and the flag (its worker already looked at the
+    // flag): take it back here.
+    if p.made.get().is_some() {
+        wanted_done(p);
+    }
+}
+
+/// After `p` is made (or given up): no longer waited on.
+fn wanted_done(p: &Pending) {
+    if p.wanted.swap(false, Ordering::SeqCst) {
+        WANTED.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -1043,6 +1079,10 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    if priority == REQUESTED {
+        // Also when a background worker is already making it: a draw waits.
+        note_wanted(p);
+    }
     if p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
@@ -1050,6 +1090,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
         }
+        wanted_done(p);
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1174,6 +1215,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                     }
                     finish_prep(&p);
                 }
+                wanted_done(&p);
                 if p.was_slow.swap(false, Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     queue.slow_now = queue.slow_now.saturating_sub(1);

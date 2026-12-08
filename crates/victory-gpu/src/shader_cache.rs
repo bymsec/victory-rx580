@@ -400,6 +400,13 @@ fn build() -> [u8; 32] {
     for value in host_cfg {
         hash.update(&value.to_le_bytes());
     }
+    // Distinct key for the capped NVIDIA ABI (by Taliban); never reuse an old
+    // translation, and never perturb uncapped / AMD cache keys.
+    if let Some((first, null)) = victory_shader::emit::nvidia_title_guard() {
+        hash.update(b"NV_DIRECT_TITLE_GUARD_V2");
+        hash.update(&first.to_le_bytes());
+        hash.update(&null.to_le_bytes());
+    }
     // Invalidate pre-fix wave32 compute & emulated-mesh translations on
     // WaveLaneCountMax=32 hosts (NVIDIA) without touching AMD (`host_cfg[0] == 64`)
     // cache keys or versions. `WAVE32_MS_V2` is mixed only when `emulate_mesh`

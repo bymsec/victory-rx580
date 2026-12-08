@@ -105,10 +105,46 @@ pub(crate) enum LiveFlag {
     // 12-04 hitches: our streaming (DirectStorage) workers run below normal,
     // level with the title's job threads (`crate::cores::stream_priority`).
     StreamLow = 52,
+    // 12-07: a texture made or released makes only its own cached views stale
+    // (`crate::descriptor::host::bump_resource_views`), not every thread's
+    // whole per-frame view cache.
+    ViewCacheFine = 53,
+    // 12-07: a guarded texture is hashed on its turn once a frame, not at
+    // every refresh of that frame (`crate::texture`, `VICTORY_TEX_HASH_ONCE`).
+    TexHashOnce = 54,
+    // 12-07 GPU6: Wave64 [numthreads(8,8,1)] + groupshared LDS tiled gather
+    // and targeted UAV barriers in `ambient.rs` (`VICTORY_AMBIENT_FAST`).
+    AmbientFast = 55,
+    // 12-07 GPU6: replace global UAV_BARRIER(NULL) in `indirect::open_batch`
+    // and `record_clamp_emu` with targeted per-source/budget UAV barriers
+    // (`VICTORY_INDCLAMP_TARGETED`).
+    IndclampTargeted = 56,
+    // 12-07 GPU6: targeted per-buffer UAV barriers + read-only skips for
+    // enhanced buffer barrier groups (`VICTORY_BUF_BARRIER_TARGETED`).
+    BufBarrierTargeted = 57,
+    // 12-07 GPU7: exact-size GPU bump-packing for indexed + compacted indirect
+    // emulated mesh draws with one bank-wide index buffer per flush and
+    // `@mesh_multi_ei` coalescing (`VICTORY_MESH_PACKED_IDX`, 0 DXIL rebuilds).
+    MeshPackedIdx = 58,
+    // 12-07 GPU8: CPU `State::tables()` fast path — cross-frame fine-invalidated
+    // `ListViews`, per-list `direct_ready` cache, single-lookup `make_listed_fast`,
+    // direct CBV short-circuit, single-lane fast `RecordHash`, and per-draw
+    // `DescCopyBatch` flush (`VICTORY_TABLES_FAST`, default ON since 12-07,
+    // see `descriptor::host::tables_fast_on`).
+    TablesFast = 59,
+    // 12-07 GPU8 Part B: set x86_64 FTZ|DAZ (`MXCSR |= 0x8040`) on title threads,
+    // matching Xbox Series console denormal handling (`VICTORY_DENORMALS`, default OFF).
+    Denormals = 60,
+    // 12-07 GPU8 Part B: ignore attempts by the title to disable Windows wake-up
+    // priority boost (`VICTORY_PRIORITY_BOOST`, default OFF).
+    PriorityBoost = 61,
+    // 12-07 GPU9: runtime hand-written HLSL shader replacement (`shader-replace/`
+    // folder, `VICTORY_SHADER_REPLACE`, default ON since 12-07, `VICTORY_AB`-compatible).
+    ShaderReplace = 62,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 53;
+const LIVE_COUNT: usize = 63;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -165,6 +201,16 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("barrier_test_indirect", LiveFlag::BarrierTestIndirect),
     ("coming_at_submit", LiveFlag::ComingAtSubmit),
     ("stream_low", LiveFlag::StreamLow),
+    ("view_cache_fine", LiveFlag::ViewCacheFine),
+    ("tex_hash_once", LiveFlag::TexHashOnce),
+    ("ambient_fast", LiveFlag::AmbientFast),
+    ("indclamp_targeted", LiveFlag::IndclampTargeted),
+    ("buf_barrier_targeted", LiveFlag::BufBarrierTargeted),
+    ("mesh_packed_idx", LiveFlag::MeshPackedIdx),
+    ("tables_fast", LiveFlag::TablesFast),
+    ("denormals", LiveFlag::Denormals),
+    ("priority_boost", LiveFlag::PriorityBoost),
+    ("shader_replace", LiveFlag::ShaderReplace),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.
@@ -267,6 +313,13 @@ impl LiveFlag {
             Self::PlacedMirror => "VICTORY_PLACED_MIRROR",
             Self::PoolTight => "VICTORY_POOL_TIGHT",
             Self::PlacedTitle => "VICTORY_PLACED_TITLE",
+            Self::AmbientFast => "VICTORY_AMBIENT_FAST",
+            Self::IndclampTargeted => "VICTORY_INDCLAMP_TARGETED",
+            Self::BufBarrierTargeted => "VICTORY_BUF_BARRIER_TARGETED",
+            Self::TablesFast => "VICTORY_TABLES_FAST",
+            Self::Denormals => "VICTORY_DENORMALS",
+            Self::PriorityBoost => "VICTORY_PRIORITY_BOOST",
+            Self::ShaderReplace => "VICTORY_SHADER_REPLACE",
             _ => return None,
         })
     }
@@ -613,6 +666,18 @@ pub(crate) fn live_or(flag: LiveFlag, env_default: bool) -> bool {
         2 => true,
         1 => false,
         _ => env_default,
+    }
+}
+
+/// Explicit `@<key>=0|1` override if set in `skip.txt`, else `None`.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn live_override(flag: LiveFlag) -> Option<bool> {
+    match LIVE_FLAGS[flag as usize].load(Relaxed) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
     }
 }
 

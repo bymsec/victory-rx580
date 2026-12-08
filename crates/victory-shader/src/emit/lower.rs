@@ -60,6 +60,35 @@ enum Val {
     Missing(Why),
 }
 
+/// Read-only helper matching [`lower`]'s `emulate_wave32_on_64` decision for
+/// mesh-emulation diagnostics census (zero DXIL change).
+pub(super) fn mesh_emulates_wave32_on_64(
+    native: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+) -> bool {
+    let StageIo::Ms(ms) = &native.io else {
+        return false;
+    };
+    if native.wave64 || host_min_wave() < 64 {
+        return false;
+    }
+    let lds_dwords = ms.lds_bytes.div_ceil(4);
+    let one_wave = ms.threads <= 32;
+    let console_lanes = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        n.starts_with("ds_swizzle")
+            || n.contains("permute")
+            || n.starts_with("v_permlane")
+            || n.starts_with("v_mbcnt")
+            || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+            || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+            || reads_mask_as_data(st, i)
+    }) || lane_constant_masks(st)
+        || !st.wide.is_empty();
+    console_lanes || (one_wave && lds_dwords > 0)
+}
+
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -299,9 +328,22 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct VertexSlot {
+    /// Starting 32-bit dword offset inside one vertex's scratch record.
+    word_offset: u32,
+    /// True when this 16-bit (`el.half`) output is stored packed as 2 × f16 per
+    /// u32 (`cols.div_ceil(2)` dwords) and unpacked via `legacyF16ToF32` in the
+    /// pass-through VS instead of the mesh compute shader.
+    packed_half: bool,
+}
+
 struct MeshEmuState {
     outputs: Vec<SigElement>,
     prims: Vec<SigElement>,
+    /// Dense per-output scratch layout (`VICTORY_EMU_PACK=1` + indexed mode);
+    /// empty when falling back to legacy `row * 4 + col` layout.
+    vert_slots: Vec<Option<VertexSlot>>,
     vertex_dwords: u32,
     prim_dwords: u32,
     verts_offset: u32,
@@ -320,9 +362,13 @@ struct MeshEmuState {
     /// every group's data: `capacity * group_stride_bytes` into the slot), and
     /// the pass-through vertex shader runs once a vertex of an indexed draw.
     indexed: bool,
+    /// The byte offset of the index buffer region (`capacity * group_stride_bytes`).
+    idx_region: V,
+    /// Maximum number of 32-bit indices that fit in the index region (`capacity * max_primitives * 3`).
+    max_indices: V,
     /// The byte address of this group's indices (indexed only).
     idx_group: V,
-    /// This group's first vertex in the draw: `group * max_vertices`.
+    /// This group's first vertex in the draw: `group * max_vertices` (or `group << shift` under `VICTORY_EMU_FAST`).
     vert_first: V,
 }
 
@@ -2400,6 +2446,32 @@ pub fn emu_indexed_on() -> bool {
     })
 }
 
+/// `VICTORY_EMU_FAST=0` disables fast emulated-mesh codegen (default ON):
+/// 128-bit vectorized vertex stores/loads (`dwordx4`), zero dead packed-prim
+/// buffer writes in indexed mode (`verts_offset = 0`), power-of-2 vertex-ID
+/// bit shifts in the pass-through VS, and runtime wave-compacted index output
+/// (`flags & 2`) with zero prologue clears. Only mesh shader translations
+/// change (keyed via `crate::emit::mesh_emu_tag`).
+pub fn emu_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EMU_FAST").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_EMU_PACK=0` disables lossless dense vertex + packed `f16` scratch
+/// layout for indexed emulated mesh pipelines (default ON when `emu_fast_on()`
+/// and `emu_indexed_on()`). Eliminates empty gap rows, trims trailing unused
+/// channels, and stores console 16-bit (`half`) outputs packed 2-per-dword
+/// in VRAM (unpacked in pass-through VS). Only mesh shader translations change
+/// (keyed via `crate::emit::mesh_emu_tag`).
+pub fn emu_pack_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        emu_fast_on()
+            && emu_indexed_on()
+            && std::env::var_os("VICTORY_EMU_PACK").is_none_or(|v| v != "0")
+    })
+}
+
 /// Whether this translation emulates barycentrics via `VICTORYBARY` / `VICTORYV*`
 /// (only when hardware lacks `SV_Barycentrics` and `VICTORY_PASCAL_BARY=1`).
 fn emulate_pascal_bary() -> bool {
@@ -2902,6 +2974,114 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
         .collect()
 }
 
+/// Builds a dense, lossless per-vertex scratch layout for indexed emulated mesh
+/// pipelines (`VICTORY_EMU_PACK=1`): eliminates empty gap rows, trims unused
+/// trailing channels, puts `SV_Position` at word 0, and packs console 16-bit
+/// (`el.half`) outputs 2-per-dword whenever every export writes paired halves
+/// together. Returns `(vert_slots, vertex_dwords)`.
+fn build_vert_slots(
+    io: &StageIo,
+    outputs: &[SigElement],
+    exports: &[Export],
+    half_map: &HashMap<u8, (bool, Option<u8>)>,
+) -> (Vec<Option<VertexSlot>>, u32) {
+    let unnamed = if let StageIo::Ms(ms) = io {
+        let named = |r: u32| {
+            ms.outputs
+                .iter()
+                .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
+        };
+        let free: std::collections::BTreeSet<u32> = outputs
+            .iter()
+            .filter(|o| o.kind == 0)
+            .filter_map(|o| o.row)
+            .filter(|&r| !named(r))
+            .collect();
+        match free.into_iter().collect::<Vec<_>>()[..] {
+            [r] => u8::try_from(r).ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let packs: Vec<(u8, Option<u8>)> = half_map
+        .iter()
+        .filter(|(_, h)| h.0)
+        .map(|(&r, h)| (r, h.1))
+        .collect();
+    let mut unsafe_half = vec![false; outputs.len()];
+    for e in exports {
+        let Target::Param { usage, row } = e.target else {
+            continue;
+        };
+        let r = match usage {
+            Usage::Other(0) => unnamed,
+            _ => Some(row),
+        };
+        let Some(r) = r else { continue };
+        let Some(&(pack2, _)) = half_map.get(&r) else {
+            continue;
+        };
+        let mut mask_by_id: HashMap<usize, u8> = HashMap::new();
+        for ch in 0..4u8 {
+            if e.values[usize::from(ch)].is_none() {
+                continue;
+            }
+            for high in [false, true] {
+                let h = 2 * ch + u8::from(high);
+                let src = if pack2 {
+                    packed_half(outputs, &packs, r, h)
+                } else {
+                    (!high).then_some((r, ch))
+                };
+                if let Some((sr, sc)) = src
+                    && let Some(id) = outputs.iter().position(|o| {
+                        o.row == Some(u32::from(sr)) && sc >= o.col && sc < o.col + o.cols
+                    })
+                {
+                    let col = sc - outputs[id].col;
+                    *mask_by_id.entry(id).or_default() |= 1u8 << col;
+                }
+            }
+        }
+        for (id, m) in mask_by_id {
+            let cols = outputs[id].cols;
+            for pair in 0..2u8 {
+                let c0 = pair * 2;
+                let c1 = c0 + 1;
+                if c1 < cols {
+                    let b0 = (m & (1u8 << c0)) != 0;
+                    let b1 = (m & (1u8 << c1)) != 0;
+                    if b0 != b1 {
+                        unsafe_half[id] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..outputs.len())
+        .filter(|&id| outputs[id].row.is_some())
+        .collect();
+    order.sort_by_key(|&id| (outputs[id].kind != 3, outputs[id].row, outputs[id].col));
+    let mut slots = vec![None; outputs.len()];
+    let mut cursor = 0u32;
+    for id in order {
+        let el = &outputs[id];
+        let packed_half = el.half && el.comp == 9 && !unsafe_half[id] && (1..=4).contains(&el.cols);
+        let words = if packed_half {
+            u32::from(el.cols).div_ceil(2)
+        } else {
+            u32::from(el.cols)
+        };
+        slots[id] = Some(VertexSlot {
+            word_offset: cursor,
+            packed_half,
+        });
+        cursor += words;
+    }
+    (slots, cursor)
+}
+
 /// Pixel inputs packing two 16-bit rows per dword whose second row the
 /// metadata leaves out (`row2` = `row`): as for outputs
 /// ([`half_outputs`]), the next 16-bit row of the signature that no input
@@ -3352,9 +3532,19 @@ impl<'a> Lower<'a> {
                         .max()
                         .unwrap_or(0)
                 };
-                let vertex_dwords = vectors(&x.outputs) * 4;
                 let prim_dwords = vectors(&x.prims) * 4;
-                let verts_offset = 4 * ms.max_primitives;
+                let indexed = emu_indexed_on() && prim_dwords == 0 && ms.max_vertices <= 512;
+                let (vert_slots, vertex_dwords) = if indexed && emu_pack_on() {
+                    let hmap = half_outputs(&x.native.io, &x.outputs);
+                    build_vert_slots(&x.native.io, &x.outputs, &x.io.exports, &hmap)
+                } else {
+                    (Vec::new(), vectors(&x.outputs) * 4)
+                };
+                let verts_offset = if indexed && emu_fast_on() {
+                    0
+                } else {
+                    4 * ms.max_primitives
+                };
                 let prims_offset = verts_offset + 4 * ms.max_vertices * vertex_dwords;
                 let group_stride_bytes = prims_offset + 4 * ms.max_primitives * prim_dwords;
                 let out_uav = s.mesh_emu_uav_handle(0);
@@ -3375,6 +3565,7 @@ impl<'a> Lower<'a> {
                 mesh_emu = Some(MeshEmuState {
                     outputs: x.outputs.clone(),
                     prims: x.prims.clone(),
+                    vert_slots,
                     vertex_dwords,
                     prim_dwords,
                     verts_offset,
@@ -3387,7 +3578,9 @@ impl<'a> Lower<'a> {
                     flags,
                     in_bounds: s.m.bool(false),
                     group_base: z,
-                    indexed: emu_indexed_on() && prim_dwords == 0 && ms.max_vertices <= 512,
+                    indexed,
+                    idx_region: z,
+                    max_indices: z,
                     idx_group: z,
                     vert_first: z,
                 });
@@ -5197,6 +5390,15 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        // The directory is the host's own copy on the card, which only the
+        // host's copies ahead of a submission change: an entry reads the
+        // same all through a dispatch, whatever the program stores (the
+        // fault note below, for one, which else parts every access from the
+        // one before it). So an entry looked up before serves again (xmem).
+        // `VICTORY_PURE_DIRECTORY=0`: looked up each time, as before.
+        if super::pure_directory() {
+            self.s.m.mark_pure(entry);
+        }
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
@@ -7206,7 +7408,9 @@ impl<'a> Lower<'a> {
         let flat = self.mesh_thread();
         let head = self.cur;
         let z = self.s.m.i32(0);
-        let is_atomic = self.s.m.cmp(head, pred::NE, flags, z);
+        let one_bit = self.s.m.i32(1);
+        let atomic_bit = self.s.m.bin(head, Bin::And, flags, one_bit);
+        let is_atomic = self.s.m.cmp(head, pred::NE, atomic_bit, z);
         let det_blk = self.s.m.new_block();
         let atomic_blk = self.s.m.new_block();
         let inc_blk = self.s.m.new_block();
@@ -7258,26 +7462,57 @@ impl<'a> Lower<'a> {
         let stride = self.s.m.i32(group_stride_bytes);
         let group_base = self.s.m.bin(join_blk, Bin::Mul, out_group, stride);
         let indexed = self.mesh_emu.as_ref().is_some_and(|e| e.indexed);
+        let fast = emu_fast_on();
         // Indexed: the groups' index lists follow every group's data
-        // (`capacity` groups), `max_primitives` triples of 32-bit indices a
-        // group, each the group's first vertex plus the corner's.
-        let (idx_group, vert_first) = if indexed {
-            let max_v = self.s.m.i32(mesh.max_vertices);
-            let vert_first = self.s.m.bin(join_blk, Bin::Mul, out_group, max_v);
+        // (`capacity * group_stride_bytes` into `out_uav`), `max_primitives`
+        // triples of 32-bit indices a group, each the group's first vertex
+        // (`out_group * max_vertices`, or `out_group << v_shift` under fast
+        // mode) plus the corner's.
+        let (idx_region, max_indices, idx_group, vert_first) = if indexed {
+            let vert_first = if fast {
+                let v_shift = mesh.max_vertices.max(1).next_power_of_two().trailing_zeros();
+                if v_shift == 0 {
+                    out_group
+                } else {
+                    let sh = self.s.m.i32(v_shift);
+                    self.s.m.bin(join_blk, Bin::Shl, out_group, sh)
+                }
+            } else {
+                let max_v = self.s.m.i32(mesh.max_vertices);
+                self.s.m.bin(join_blk, Bin::Mul, out_group, max_v)
+            };
             let region = self.s.m.bin(join_blk, Bin::Mul, capacity, stride);
+            let max_idx_per_g = self.s.m.i32(mesh.max_primitives * 3);
+            let max_indices = self.s.m.bin(join_blk, Bin::Mul, capacity, max_idx_per_g);
             let per_group = self.s.m.i32(mesh.max_primitives * 12);
             let g_off = self.s.m.bin(join_blk, Bin::Mul, out_group, per_group);
             let idx_group = self.s.m.bin(join_blk, Bin::Add, region, g_off);
-            (idx_group, vert_first)
+            (region, max_indices, idx_group, vert_first)
         } else {
-            (z, z)
+            (z, z, z, z)
         };
         if let Some(emu) = self.mesh_emu.as_mut() {
             emu.in_bounds = in_bounds;
             emu.group_base = group_base;
+            emu.idx_region = idx_region;
+            emu.max_indices = max_indices;
             emu.idx_group = idx_group;
             emu.vert_first = vert_first;
         }
+
+        // Under `VICTORY_EMU_FAST` + indexed mode, compacted draws (`flags & 2`)
+        // write only surviving triangles via wave ballot into `meta_uav[16]` and
+        // skip the prologue clearing loop completely (zero VRAM writes for culled
+        // meshlets). Non-compacted indexed draws skip the dead packed-prim write
+        // and pre-fill degenerate `(0, 0, 0)` triples for post-T&L cache hits.
+        let prologue_guard = if indexed && fast {
+            let k2_bit = self.s.m.i32(2);
+            let compact_bit = self.s.m.bin(join_blk, Bin::And, flags, k2_bit);
+            let not_compact = self.s.m.cmp(join_blk, pred::EQ, compact_bit, z);
+            Some(self.begin_guarded(Some(not_compact)))
+        } else {
+            None
+        };
 
         let max_p = self.s.m.i32(mesh.max_primitives);
         let k12 = self.s.m.i32(12);
@@ -7302,19 +7537,23 @@ impl<'a> Lower<'a> {
             };
             let at = self.begin_guarded(Some(guard));
             let bc = self.cur;
-            let byte = self.s.m.bin(bc, Bin::Shl, p, k2);
-            let addr = self.s.m.bin(bc, Bin::Add, group_base, byte);
-            self.s.op(
-                bc,
-                "rawBufferStore.i32",
-                Attr::NoUnwind,
-                self.s.t.void,
-                140,
-                &[out_uav, addr, iu, cull, iu, iu, iu, mask1, four],
-            );
+            if !(indexed && fast) {
+                let byte = self.s.m.bin(bc, Bin::Shl, p, k2);
+                let addr = self.s.m.bin(bc, Bin::Add, group_base, byte);
+                self.s.op(
+                    bc,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    self.s.t.void,
+                    140,
+                    &[out_uav, addr, iu, cull, iu, iu, iu, mask1, four],
+                );
+            }
             if indexed {
                 // No area until the lane exports it (`emit_indices`, the
-                // same lane: program order).
+                // same lane: program order). Under `VICTORY_EMU_FAST`, use
+                // `(0, 0, 0)` so culled meshlets hit vertex 0 in the post-T&L cache.
+                let deg = if fast { z } else { vert_first };
                 let i_off = self.s.m.bin(bc, Bin::Mul, p, k12);
                 let i_addr = self.s.m.bin(bc, Bin::Add, idx_group, i_off);
                 self.s.op(
@@ -7323,10 +7562,13 @@ impl<'a> Lower<'a> {
                     Attr::NoUnwind,
                     self.s.t.void,
                     140,
-                    &[out_uav, i_addr, iu, vert_first, vert_first, vert_first, iu, mask3, four],
+                    &[out_uav, i_addr, iu, deg, deg, deg, iu, mask3, four],
                 );
             }
             self.end_guarded(at, &[]);
+        }
+        if let Some(pg) = prologue_guard {
+            self.end_guarded(pg, &[]);
         }
         Ok(())
     }
@@ -10054,13 +10296,17 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        // The permanent null descriptor is a float Texture2D SRV. Never
+        // redirect buffer/UAV/other-dimensional accesses to that descriptor
+        // (NVIDIA capped-heap direct title guard by Taliban).
+        let guard_title = !sampler && props == (2, 0x409);
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
+                let index = self.handle_index(*load, *first, sampler, guard_title)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -10113,7 +10359,7 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
-                let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let phi = self.descriptor_phi(*block, args, sampler, 8, guard_title)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
@@ -10130,8 +10376,8 @@ impl<'a> Lower<'a> {
                     Val::Bit(x) => x,
                     _ => return Err("SCC without a value"),
                 };
-                let set = self.heap_index(a, fa, sampler)?;
-                let clear = self.heap_index(b, fb, sampler)?;
+                let set = self.handle_index(a, fa, sampler, guard_title)?;
+                let clear = self.handle_index(b, fb, sampler, guard_title)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
@@ -10140,7 +10386,7 @@ impl<'a> Lower<'a> {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
-                let index = self.lane_heap_index(src, sampler)?;
+                let index = self.lane_heap_index(src, sampler, guard_title)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
@@ -10198,6 +10444,7 @@ impl<'a> Lower<'a> {
         args: &[Source],
         sampler: bool,
         depth: u32,
+        guard_title: bool,
     ) -> Result<V, Why> {
         const WHY: Why = "a descriptor chosen by control flow";
         let p = self.x.p;
@@ -10211,12 +10458,12 @@ impl<'a> Lower<'a> {
             let index = match arg {
                 Source::Loaded { load, first } => {
                     let here = std::mem::replace(&mut self.cur, at);
-                    let index = self.heap_index(*load, *first, sampler);
+                    let index = self.handle_index(*load, *first, sampler, guard_title);
                     self.cur = here;
                     index?
                 }
                 Source::Phi { block: inner, args: inner_args } if depth > 0 => {
-                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
+                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1, guard_title)?
                 }
                 _ => return Err(WHY),
             };
@@ -10433,10 +10680,13 @@ impl<'a> Lower<'a> {
     /// The heap index of a descriptor that may differ between lanes,
     /// computed in the current block (or, chosen by control flow, at the
     /// join).
-    fn lane_heap_index(&mut self, src: &Source, sampler: bool) -> Result<V, Why> {
+    fn lane_heap_index(&mut self, src: &Source, sampler: bool, guard_title: bool) -> Result<V, Why> {
         match src {
-            Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
-            Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler),
+            Source::Loaded { load, first } => self.handle_index(*load, *first, sampler, guard_title),
+            Source::Fetched { load, first } => {
+                let index = self.fetched_index(*load, *first, sampler)?;
+                Ok(self.nvidia_direct_title_index(*load, index, guard_title))
+            }
             Source::Lanes { mask, args } | Source::Select { scc: mask, args } => {
                 let [a, b] = &args[..] else {
                     return Err("a descriptor chosen per lane");
@@ -10455,8 +10705,8 @@ impl<'a> Lower<'a> {
                         _ => return Err("SCC without a value"),
                     }
                 };
-                let set = self.lane_heap_index(a, sampler)?;
-                let clear = self.lane_heap_index(b, sampler)?;
+                let set = self.lane_heap_index(a, sampler, guard_title)?;
+                let clear = self.lane_heap_index(b, sampler, guard_title)?;
                 Ok(self.s.m.select(self.cur, cond, set, clear))
             }
             Source::LanePhi { block, args } => {
@@ -10477,7 +10727,7 @@ impl<'a> Lower<'a> {
                     let index = match arg {
                         Some(arg) => {
                             let here = std::mem::replace(&mut self.cur, at);
-                            let index = self.lane_heap_index(arg, sampler);
+                            let index = self.lane_heap_index(arg, sampler, guard_title);
                             self.cur = here;
                             index?
                         }
@@ -10573,6 +10823,39 @@ impl<'a> Lower<'a> {
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+    }
+
+    fn handle_index(&mut self, load: Site, first: u8, sampler: bool, guard_title: bool) -> Result<V, Why> {
+        let index = self.heap_index(load, first, sampler)?;
+        Ok(self.nvidia_direct_title_index(load, index, guard_title))
+    }
+
+    /// Guard only title-picked float Texture2D SRVs on capped NVIDIA heaps,
+    /// not host table addresses or buffer metadata (fix by Taliban). Apply on
+    /// each source leaf before a phi/select so a mixed direct/table access
+    /// retains the correct provenance. No-op on AMD / uncapped hosts.
+    fn nvidia_direct_title_index(&mut self, load: Site, index: V, guard_title: bool) -> V {
+        if !guard_title {
+            return index;
+        }
+        let Some((first_dynamic, null_slot)) = super::shader::nvidia_title_guard() else {
+            return index;
+        };
+        let direct = self
+            .scalar
+            .get(&load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::ResourceHeap);
+        if !direct {
+            return index;
+        }
+        let c = self.cur;
+        let first = self.s.m.i32(first_dynamic);
+        let null = self.s.m.i32(null_slot);
+        let inside = self.s.m.cmp(c, pred::IULT, index, first);
+        let mapped = self.s.m.select(c, inside, index, null);
+        self.s.m.tag(mapped, Tag::Clamp);
+        mapped
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -15252,6 +15535,263 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        if let Some((_, out_uav, group_base, base_off, stride_dwords)) = emu_store
+            && !primitive
+            && self
+                .mesh_emu
+                .as_ref()
+                .is_some_and(|e| !e.vert_slots.is_empty())
+        {
+            // Dense lossless scratch layout (`VICTORY_EMU_PACK=1`): store full
+            // 32-bit outputs tightly and keep 16-bit (`el.half`) outputs packed
+            // 2-per-dword in VRAM, coalescing contiguous dwords into `dwordx4/3/2`.
+            let vert_slots = self
+                .mesh_emu
+                .as_ref()
+                .expect("mesh_emu")
+                .vert_slots
+                .clone();
+            let mut dwords: Vec<(u32, V)> = Vec::new();
+            let mut half_pairs: Vec<(u32, [Option<(Value, bool)>; 2])> = Vec::new();
+            for (id, col, value, half) in stores {
+                elements(self, false)[id].usage |= 1 << col;
+                let Some(slot) = vert_slots.get(id).copied().flatten() else {
+                    continue;
+                };
+                if slot.packed_half {
+                    let w = slot.word_offset + u32::from(col / 2);
+                    let hi_pos = usize::from(col % 2);
+                    let src_high = half.unwrap_or(false);
+                    if let Some(entry) = half_pairs.iter_mut().find(|(ew, _)| *ew == w) {
+                        entry.1[hi_pos] = Some((value, src_high));
+                    } else {
+                        let mut arr = [None; 2];
+                        arr[hi_pos] = Some((value, src_high));
+                        half_pairs.push((w, arr));
+                    }
+                } else {
+                    let mut x = self.i32_of(value)?;
+                    if let Some(high) = half {
+                        let c = self.cur;
+                        if high {
+                            let k16 = self.s.m.i32(16);
+                            x = self.s.m.bin(c, Bin::LShr, x, k16);
+                        }
+                        let f32t = self.s.t.f32;
+                        let f = self
+                            .s
+                            .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                        x = self.as_int(f);
+                    }
+                    dwords.push((slot.word_offset + u32::from(col), x));
+                }
+            }
+            for (w, pair) in half_pairs {
+                let packed = match (pair[0], pair[1]) {
+                    // Exact `pack2` register match: already `(lo | hi << 16)`, 0 ALU ops!
+                    (Some((v0, false)), Some((v1, true))) if v0 == v1 => self.i32_of(v0)?,
+                    (Some((v0, h0)), Some((v1, h1))) => {
+                        let mut lo = self.i32_of(v0)?;
+                        let mut hi = self.i32_of(v1)?;
+                        let c = self.cur;
+                        let k16 = self.s.m.i32(16);
+                        lo = if h0 {
+                            self.s.m.bin(c, Bin::LShr, lo, k16)
+                        } else {
+                            let m = self.s.m.i32(0xFFFF);
+                            self.s.m.bin(c, Bin::And, lo, m)
+                        };
+                        hi = if h1 {
+                            let m = self.s.m.i32(0xFFFF_0000);
+                            self.s.m.bin(c, Bin::And, hi, m)
+                        } else {
+                            self.s.m.bin(c, Bin::Shl, hi, k16)
+                        };
+                        self.s.m.bin(c, Bin::Or, lo, hi)
+                    }
+                    (Some((v0, h0)), None) => {
+                        let mut lo = self.i32_of(v0)?;
+                        if h0 {
+                            let c = self.cur;
+                            let k16 = self.s.m.i32(16);
+                            lo = self.s.m.bin(c, Bin::LShr, lo, k16);
+                        }
+                        lo
+                    }
+                    (None, Some((v1, h1))) => {
+                        let mut hi = self.i32_of(v1)?;
+                        let c = self.cur;
+                        if h1 {
+                            let m = self.s.m.i32(0xFFFF_0000);
+                            hi = self.s.m.bin(c, Bin::And, hi, m);
+                        } else {
+                            let k16 = self.s.m.i32(16);
+                            hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                        }
+                        hi
+                    }
+                    (None, None) => continue,
+                };
+                dwords.push((w, packed));
+            }
+            if !dwords.is_empty() {
+                // Sort by dword offset keeping last write if duplicate.
+                let mut map: std::collections::BTreeMap<u32, V> = std::collections::BTreeMap::new();
+                for (w, v) in dwords {
+                    map.insert(w, v);
+                }
+                let sorted: Vec<(u32, V)> = map.into_iter().collect();
+                let flat = self.mesh_thread();
+                let cur = self.cur;
+                let stride_b = self.s.m.i32(stride_dwords * 4);
+                let elem_bytes = self.s.m.bin(cur, Bin::Mul, flat, stride_b);
+                let with_base = if base_off == 0 {
+                    elem_bytes
+                } else {
+                    let b_off = self.s.m.i32(base_off);
+                    self.s.m.bin(cur, Bin::Add, b_off, elem_bytes)
+                };
+                let elem_base = self.s.m.bin(cur, Bin::Add, group_base, with_base);
+                let iu = self.s.m.undef(self.s.t.i32);
+                let void = self.s.t.void;
+                let group_stride_bytes = self
+                    .mesh_emu
+                    .as_ref()
+                    .map_or(0, |e| e.group_stride_bytes);
+                let aligned_16 =
+                    base_off % 16 == 0 && stride_dwords % 4 == 0 && group_stride_bytes % 16 == 0;
+                let mut i = 0;
+                while i < sorted.len() {
+                    let start_w = sorted[i].0;
+                    let mut len = 1usize;
+                    while len < 4 && i + len < sorted.len() && sorted[i + len].0 == start_w + len as u32 {
+                        len += 1;
+                    }
+                    let byte = start_w * 4;
+                    let addr = if byte == 0 {
+                        elem_base
+                    } else {
+                        let b_v = self.s.m.i32(byte);
+                        self.s.m.bin(cur, Bin::Add, elem_base, b_v)
+                    };
+                    let mut vals = [iu; 4];
+                    for k in 0..len {
+                        vals[k] = sorted[i + k].1;
+                    }
+                    let mask = self.s.m.i8(((1u32 << len) - 1) as u8);
+                    let al = self.s.m.i32(if start_w % 4 == 0 && aligned_16 { 16 } else { 4 });
+                    self.s.op(
+                        cur,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        140,
+                        &[out_uav, addr, iu, vals[0], vals[1], vals[2], vals[3], mask, al],
+                    );
+                    i += len;
+                }
+            }
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
+        if let Some((_, out_uav, group_base, base_off, stride_dwords)) = emu_store
+            && emu_fast_on()
+        {
+            // Coalesce contiguous components of each exported row into a single
+            // `rawBufferStore.i32` (`dwordx4` / `x3` / `x2`) and compute the
+            // element base address once per export instruction.
+            let mut rows: Vec<(u32, [Option<V>; 4])> = Vec::new();
+            for (id, col, value, half) in stores {
+                let mut x = self.i32_of(value)?;
+                if let Some(high) = half {
+                    let c = self.cur;
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                }
+                let (el_row, el_col) = {
+                    let el = &mut elements(self, primitive)[id];
+                    el.usage |= 1 << col;
+                    (el.row, el.col)
+                };
+                if let Some(row) = el_row {
+                    let rc = usize::from(el_col + col);
+                    if rc < 4 {
+                        if let Some(entry) = rows.iter_mut().find(|(r, _)| *r == row) {
+                            entry.1[rc] = Some(x);
+                        } else {
+                            let mut arr = [None; 4];
+                            arr[rc] = Some(x);
+                            rows.push((row, arr));
+                        }
+                    }
+                }
+            }
+            if !rows.is_empty() {
+                let flat = self.mesh_thread();
+                let cur = self.cur;
+                let stride_b = self.s.m.i32(stride_dwords * 4);
+                let elem_bytes = self.s.m.bin(cur, Bin::Mul, flat, stride_b);
+                let with_base = if base_off == 0 {
+                    elem_bytes
+                } else {
+                    let b_off = self.s.m.i32(base_off);
+                    self.s.m.bin(cur, Bin::Add, b_off, elem_bytes)
+                };
+                let elem_base = self.s.m.bin(cur, Bin::Add, group_base, with_base);
+                let iu = self.s.m.undef(self.s.t.i32);
+                let void = self.s.t.void;
+                let group_stride_bytes = self
+                    .mesh_emu
+                    .as_ref()
+                    .map_or(0, |e| e.group_stride_bytes);
+                let aligned_16 =
+                    base_off % 16 == 0 && stride_dwords % 4 == 0 && group_stride_bytes % 16 == 0;
+                for (row, arr) in rows {
+                    let mut c = 0usize;
+                    while c < 4 {
+                        if arr[c].is_none() {
+                            c += 1;
+                            continue;
+                        }
+                        let start = c;
+                        while c < 4 && arr[c].is_some() {
+                            c += 1;
+                        }
+                        let len = c - start;
+                        let byte = (row * 4 + start as u32) * 4;
+                        let addr = if byte == 0 {
+                            elem_base
+                        } else {
+                            let b_v = self.s.m.i32(byte);
+                            self.s.m.bin(cur, Bin::Add, elem_base, b_v)
+                        };
+                        let mut vals = [iu; 4];
+                        for k in 0..len {
+                            vals[k] = arr[start + k].expect("present");
+                        }
+                        let mask = self.s.m.i8(((1u32 << len) - 1) as u8);
+                        let al = self.s.m.i32(if start == 0 && aligned_16 { 16 } else { 4 });
+                        self.s.op(
+                            cur,
+                            "rawBufferStore.i32",
+                            Attr::NoUnwind,
+                            void,
+                            140,
+                            &[out_uav, addr, iu, vals[0], vals[1], vals[2], vals[3], mask, al],
+                        );
+                    }
+                }
+            }
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -15408,28 +15948,32 @@ impl<'a> Lower<'a> {
             } else {
                 x
             };
+            let indexed = self.mesh_emu.as_ref().is_some_and(|e| e.indexed);
+            let fast = emu_fast_on();
             let k2 = self.s.m.i32(2);
-            let byte = self.s.m.bin(c, Bin::Shl, flat, k2);
-            let addr = self.s.m.bin(c, Bin::Add, group_base, byte);
             let (iu, mask, al, void) = (
                 self.s.m.undef(self.s.t.i32),
                 self.s.m.i8(1),
                 self.s.m.i32(4),
                 self.s.t.void,
             );
-            self.s.op(
-                c,
-                "rawBufferStore.i32",
-                Attr::NoUnwind,
-                void,
-                140,
-                &[out_uav, addr, iu, stored, iu, iu, iu, mask, al],
-            );
-            if let Some((idx_group, vert_first)) = self
+            if !(indexed && fast) {
+                let byte = self.s.m.bin(c, Bin::Shl, flat, k2);
+                let addr = self.s.m.bin(c, Bin::Add, group_base, byte);
+                self.s.op(
+                    c,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[out_uav, addr, iu, stored, iu, iu, iu, mask, al],
+                );
+            }
+            if let Some((idx_region, max_indices, idx_group, vert_first, meta_uav, flags)) = self
                 .mesh_emu
                 .as_ref()
                 .filter(|e| e.indexed)
-                .map(|e| (e.idx_group, e.vert_first))
+                .map(|e| (e.idx_region, e.max_indices, e.idx_group, e.vert_first, e.meta_uav, e.flags))
                 && let Some(m) = self.mesh_info
             {
                 // The corners as the pass-through shader reads them (an index
@@ -15439,7 +15983,8 @@ impl<'a> Lower<'a> {
                 let culled = self.s.m.cmp(c, pred::SLT, stored, z);
                 let mask9 = self.s.m.i32(0x1FF);
                 let last = self.s.m.i32(m.max_vertices.saturating_sub(1));
-                let mut corners = [vert_first; 3];
+                let deg = if fast { z } else { vert_first };
+                let mut corners = [deg; 3];
                 for (k, corner) in corners.iter_mut().enumerate() {
                     let raw = if k == 0 {
                         stored
@@ -15451,20 +15996,150 @@ impl<'a> Lower<'a> {
                     let over = self.s.m.cmp(c, pred::IUGT, raw, last);
                     let v = self.s.m.select(c, over, last, raw);
                     let index = self.s.m.bin(c, Bin::Add, vert_first, v);
-                    *corner = self.s.m.select(c, culled, vert_first, index);
+                    *corner = self.s.m.select(c, culled, deg, index);
                 }
-                let k12 = self.s.m.i32(12);
-                let i_off = self.s.m.bin(c, Bin::Mul, flat, k12);
-                let i_addr = self.s.m.bin(c, Bin::Add, idx_group, i_off);
                 let mask3 = self.s.m.i8(7);
-                self.s.op(
-                    c,
-                    "rawBufferStore.i32",
-                    Attr::NoUnwind,
-                    void,
-                    140,
-                    &[out_uav, i_addr, iu, corners[0], corners[1], corners[2], iu, mask3, al],
-                );
+                if fast {
+                    let k2_bit = self.s.m.i32(2);
+                    let compact_bit = self.s.m.bin(c, Bin::And, flags, k2_bit);
+                    let is_compact = self.s.m.cmp(c, pred::NE, compact_bit, z);
+                    let compact_blk = self.s.m.new_block();
+                    let fallback_blk = self.s.m.new_block();
+                    let done_blk = self.s.m.new_block();
+                    self.s
+                        .m
+                        .terminate(c, Term::CondBr(is_compact, compact_blk, fallback_blk));
+
+                    // Compacted path (`flags & 2`): wave-ballot surviving triangles
+                    // into one atomic add on `meta_uav[16]` (`IndexCountPerInstance`)
+                    // and pack only live triangles into `idx_region`.
+                    self.cur = compact_blk;
+                    let not_culled = self.s.m.cmp(compact_blk, pred::SGE, stored, z);
+                    let live_at = self.begin_guarded(Some(not_culled));
+                    let lc = self.cur;
+                    let i32t = self.s.t.i32;
+                    self.s.flags |= flags::WAVE_OPS;
+                    let four_ty = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let t_bool = self.s.m.bool(true);
+                    let ballot =
+                        self.s
+                            .op(lc, "waveActiveBallot", Attr::NoUnwind, four_ty, 116, &[t_bool]);
+                    let b_lo = self.s.m.extract(lc, ballot, 0);
+                    let b_hi = self.s.m.extract(lc, ballot, 1);
+                    let cnt_lo =
+                        self.s
+                            .op(lc, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b_lo]);
+                    let cnt_hi =
+                        self.s
+                            .op(lc, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b_hi]);
+                    let cnt = self.s.m.bin(lc, Bin::Add, cnt_lo, cnt_hi);
+                    let k3 = self.s.m.i32(3);
+                    let add_indices = self.s.m.bin(lc, Bin::Mul, cnt, k3);
+                    let hw_lane = self.s.op(lc, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                    let first_lane = self.s.op(
+                        lc,
+                        "waveReadLaneFirst.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        118,
+                        &[hw_lane],
+                    );
+                    let is_first = self.s.m.cmp(lc, pred::EQ, hw_lane, first_lane);
+                    let first_blk = self.s.m.new_block();
+                    let after_first = self.s.m.new_block();
+                    self.s
+                        .m
+                        .terminate(lc, Term::CondBr(is_first, first_blk, after_first));
+
+                    let off16 = self.s.m.i32(16);
+                    let alloc = self.s.op(
+                        first_blk,
+                        "atomicBinOp.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        78,
+                        &[meta_uav, z, off16, iu, iu, add_indices],
+                    );
+                    self.s.m.terminate(first_blk, Term::Br(after_first));
+
+                    self.cur = after_first;
+                    let alloc_phi = self.s.m.phi(after_first, i32t);
+                    self.s
+                        .m
+                        .set_phi(alloc_phi, vec![(alloc, first_blk), (z, lc)]);
+                    let base = self.s.op(
+                        after_first,
+                        "waveReadLaneFirst.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        118,
+                        &[alloc_phi],
+                    );
+                    let k31 = self.s.m.i32(31);
+                    let k32 = self.s.m.i32(32);
+                    let one = self.s.m.i32(1);
+                    let is_lo = self.s.m.cmp(after_first, pred::IULT, hw_lane, k32);
+                    let sh = self.s.m.bin(after_first, Bin::And, hw_lane, k31);
+                    let bit = self.s.m.bin(after_first, Bin::Shl, one, sh);
+                    let mask_under = self.s.m.bin(after_first, Bin::Sub, bit, one);
+                    let lo_masked = self.s.m.bin(after_first, Bin::And, b_lo, mask_under);
+                    let hi_masked = self.s.m.bin(after_first, Bin::And, b_hi, mask_under);
+                    let lo_bits = self.s.m.select(after_first, is_lo, lo_masked, b_lo);
+                    let hi_bits = self.s.m.select(after_first, is_lo, z, hi_masked);
+                    let p_lo =
+                        self.s
+                            .op(after_first, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[lo_bits]);
+                    let p_hi =
+                        self.s
+                            .op(after_first, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[hi_bits]);
+                    let prefix = self.s.m.bin(after_first, Bin::Add, p_lo, p_hi);
+                    let p3 = self.s.m.bin(after_first, Bin::Mul, prefix, k3);
+                    let my_idx = self.s.m.bin(after_first, Bin::Add, base, p3);
+                    let idx_ok = self.s.m.cmp(after_first, pred::IULT, my_idx, max_indices);
+                    let store_at = self.begin_guarded(Some(idx_ok));
+                    let sc = self.cur;
+                    let i_byte = self.s.m.bin(sc, Bin::Shl, my_idx, k2);
+                    let i_addr = self.s.m.bin(sc, Bin::Add, idx_region, i_byte);
+                    self.s.op(
+                        sc,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        140,
+                        &[out_uav, i_addr, iu, corners[0], corners[1], corners[2], iu, mask3, al],
+                    );
+                    self.end_guarded(store_at, &[]);
+                    self.end_guarded(live_at, &[]);
+                    self.s.m.terminate(self.cur, Term::Br(done_blk));
+
+                    // Non-compacted fallback (`flags & 2 == 0`).
+                    self.cur = fallback_blk;
+                    let k12 = self.s.m.i32(12);
+                    let i_off = self.s.m.bin(fallback_blk, Bin::Mul, flat, k12);
+                    let i_addr = self.s.m.bin(fallback_blk, Bin::Add, idx_group, i_off);
+                    self.s.op(
+                        fallback_blk,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        140,
+                        &[out_uav, i_addr, iu, corners[0], corners[1], corners[2], iu, mask3, al],
+                    );
+                    self.s.m.terminate(fallback_blk, Term::Br(done_blk));
+                    self.cur = done_blk;
+                } else {
+                    let k12 = self.s.m.i32(12);
+                    let i_off = self.s.m.bin(c, Bin::Mul, flat, k12);
+                    let i_addr = self.s.m.bin(c, Bin::Add, idx_group, i_off);
+                    self.s.op(
+                        c,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        140,
+                        &[out_uav, i_addr, iu, corners[0], corners[1], corners[2], iu, mask3, al],
+                    );
+                }
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -15578,13 +16253,16 @@ impl<'a> Lower<'a> {
             orig_row: u32,
             col: u8,
             cols: u8,
+            slot: Option<VertexSlot>,
         }
+        let vert_slots = emu.vert_slots;
         let mut sorted_outputs: Vec<_> = emu
             .outputs
             .into_iter()
-            .filter_map(|e| e.row.map(|r| (r, e)))
+            .enumerate()
+            .filter_map(|(orig_id, e)| e.row.map(|r| (orig_id, r, e)))
             .collect();
-        sorted_outputs.sort_by_key(|(r, e)| (*r, e.col));
+        sorted_outputs.sort_by_key(|(_, r, e)| (*r, e.col));
         let mut sorted_prims: Vec<_> = emu
             .prims
             .into_iter()
@@ -15592,9 +16270,10 @@ impl<'a> Lower<'a> {
             .collect();
         sorted_prims.sort_by_key(|(r, e)| (*r, e.col));
         let mut vs_outs = Vec::new();
-        for (orig_row, mut el) in sorted_outputs {
+        for (orig_id, orig_row, mut el) in sorted_outputs {
             el.usage = (1 << el.cols) - 1;
             let id = s.outputs.len();
+            let slot = vert_slots.get(orig_id).copied().flatten();
             vs_outs.push(VsOut {
                 id,
                 is_pos: el.kind == 3,
@@ -15603,6 +16282,7 @@ impl<'a> Lower<'a> {
                 orig_row,
                 col: el.col,
                 cols: el.cols,
+                slot,
             });
             s.outputs.push(el);
         }
@@ -15619,6 +16299,7 @@ impl<'a> Lower<'a> {
                 orig_row,
                 col: el.col,
                 cols: el.cols,
+                slot: None,
             });
             s.outputs.push(el);
         }
@@ -15649,20 +16330,152 @@ impl<'a> Lower<'a> {
         // Indexed (`VICTORY_EMU_INDEXED=1`, no per-primitive outputs): the
         // vertex index is the group's first vertex plus the vertex, and the
         // shader runs once a vertex the input assembler finds.
+        let fast = emu_fast_on();
         if emu.indexed {
-            let max_v = s.m.i32(mesh.max_vertices);
-            let g = s.m.bin(b, Bin::UDiv, vid, max_v);
-            let v = s.m.bin(b, Bin::URem, vid, max_v);
+            let (g, v) = if fast {
+                let v_shift = mesh.max_vertices.max(1).next_power_of_two().trailing_zeros();
+                if v_shift == 0 {
+                    (vid, z)
+                } else {
+                    let sh = s.m.i32(v_shift);
+                    let msk = s.m.i32((1u32 << v_shift) - 1);
+                    (s.m.bin(b, Bin::LShr, vid, sh), s.m.bin(b, Bin::And, vid, msk))
+                }
+            } else {
+                let max_v = s.m.i32(mesh.max_vertices);
+                (s.m.bin(b, Bin::UDiv, vid, max_v), s.m.bin(b, Bin::URem, vid, max_v))
+            };
             let stride = s.m.i32(emu.group_stride_bytes);
             let group_base = s.m.bin(b, Bin::Mul, g, stride);
             let v_stride_b = s.m.i32(emu.vertex_dwords * 4);
             let v_off = s.m.bin(b, Bin::Mul, v, v_stride_b);
-            let verts_off_v = s.m.i32(emu.verts_offset);
-            let v_base_0 = s.m.bin(b, Bin::Add, group_base, verts_off_v);
+            let v_base_0 = if emu.verts_offset == 0 {
+                group_base
+            } else {
+                let verts_off_v = s.m.i32(emu.verts_offset);
+                s.m.bin(b, Bin::Add, group_base, verts_off_v)
+            };
             let v_base = s.m.bin(b, Bin::Add, v_base_0, v_off);
             let align4 = s.m.i32(4);
+            let align16 = s.m.i32(16);
+            let aligned_16 = emu.verts_offset % 16 == 0
+                && emu.vertex_dwords % 4 == 0
+                && emu.group_stride_bytes % 16 == 0;
             let mask1 = s.m.i8(1);
+            let k16 = s.m.i32(16);
             for out in vs_outs.iter().filter(|o| !o.is_prim) {
+                if let Some(vs_slot) = out.slot {
+                    let words = if vs_slot.packed_half {
+                        u32::from(out.cols).div_ceil(2)
+                    } else {
+                        u32::from(out.cols)
+                    };
+                    if words > 0 && words <= 4 {
+                        let byte = vs_slot.word_offset * 4;
+                        let addr = if byte == 0 {
+                            v_base
+                        } else {
+                            let b_v = s.m.i32(byte);
+                            s.m.bin(b, Bin::Add, v_base, b_v)
+                        };
+                        let mask = s.m.i8(((1u32 << words) - 1) as u8);
+                        let al = if vs_slot.word_offset % 4 == 0 && aligned_16 {
+                            align16
+                        } else {
+                            align4
+                        };
+                        let r = s.op(
+                            b,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            s.t.res_ret,
+                            139,
+                            &[srv, addr, iu, mask, al],
+                        );
+                        if vs_slot.packed_half {
+                            for c in 0..out.cols {
+                                let wf = s.m.extract(b, r, u32::from(c / 2));
+                                let mut wi = s.m.cast(b, Cast::Bitcast, wf, s.t.i32);
+                                if c % 2 == 1 {
+                                    wi = s.m.bin(b, Bin::LShr, wi, k16);
+                                }
+                                let val_f = s.op(
+                                    b,
+                                    "legacyF16ToF32",
+                                    Attr::ReadNone,
+                                    s.t.f32,
+                                    131,
+                                    &[wi],
+                                );
+                                let args = [s.m.i32(out.id as u32), z, s.m.i8(c), val_f];
+                                s.op(
+                                    b,
+                                    "storeOutput.f32",
+                                    Attr::NoUnwind,
+                                    s.t.void,
+                                    5,
+                                    &args,
+                                );
+                            }
+                        } else {
+                            for c in 0..out.cols {
+                                let val_f = s.m.extract(b, r, u32::from(c));
+                                let (suffix, val) = if out.is_pos || out.comp == 9 {
+                                    (".f32", val_f)
+                                } else {
+                                    (".i32", s.m.cast(b, Cast::Bitcast, val_f, s.t.i32))
+                                };
+                                let args = [s.m.i32(out.id as u32), z, s.m.i8(c), val];
+                                s.op(
+                                    b,
+                                    &format!("storeOutput{suffix}"),
+                                    Attr::NoUnwind,
+                                    s.t.void,
+                                    5,
+                                    &args,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if fast && out.cols > 1 && out.cols <= 4 {
+                    let slot = out.orig_row * 4 + u32::from(out.col);
+                    let addr = if slot == 0 {
+                        v_base
+                    } else {
+                        let byte = s.m.i32(slot * 4);
+                        s.m.bin(b, Bin::Add, v_base, byte)
+                    };
+                    let mask = s.m.i8(((1u32 << out.cols) - 1) as u8);
+                    let al = if out.col == 0 && aligned_16 { align16 } else { align4 };
+                    let r = s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        s.t.res_ret,
+                        139,
+                        &[srv, addr, iu, mask, al],
+                    );
+                    for c in 0..out.cols {
+                        let val_f = s.m.extract(b, r, u32::from(c));
+                        let (suffix, val) = if out.is_pos || out.comp == 9 {
+                            (".f32", val_f)
+                        } else {
+                            (".i32", s.m.cast(b, Cast::Bitcast, val_f, s.t.i32))
+                        };
+                        let args = [s.m.i32(out.id as u32), z, s.m.i8(c), val];
+                        s.op(
+                            b,
+                            &format!("storeOutput{suffix}"),
+                            Attr::NoUnwind,
+                            s.t.void,
+                            5,
+                            &args,
+                        );
+                    }
+                    continue;
+                }
                 for c in 0..out.cols {
                     let slot = out.orig_row * 4 + u32::from(out.col + c);
                     let byte = s.m.i32(slot * 4);
@@ -15799,6 +16612,42 @@ impl<'a> Lower<'a> {
         let nan_i = s.m.i32(0x7FC0_0000);
         for out in vs_outs {
             let base = if out.is_prim { p_base } else { v_base };
+            if fast && out.cols > 1 && out.cols <= 4 {
+                let slot = out.orig_row * 4 + u32::from(out.col);
+                let byte = s.m.i32(slot * 4);
+                let addr = s.m.bin(b, Bin::Add, base, byte);
+                let mask = s.m.i8(((1u32 << out.cols) - 1) as u8);
+                let r = s.op(
+                    b,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[srv, addr, iu, mask, align4],
+                );
+                for c in 0..out.cols {
+                    let val_f = s.m.extract(b, r, u32::from(c));
+                    let (suffix, val) = if out.is_pos {
+                        let as_i = s.m.cast(b, Cast::Bitcast, val_f, s.t.i32);
+                        let sel = s.m.select(b, culled, nan_i, as_i);
+                        (".f32", s.m.cast(b, Cast::Bitcast, sel, s.t.f32))
+                    } else if out.comp == 9 {
+                        (".f32", val_f)
+                    } else {
+                        (".i32", s.m.cast(b, Cast::Bitcast, val_f, s.t.i32))
+                    };
+                    let args = [s.m.i32(out.id as u32), z, s.m.i8(c), val];
+                    s.op(
+                        b,
+                        &format!("storeOutput{suffix}"),
+                        Attr::NoUnwind,
+                        s.t.void,
+                        5,
+                        &args,
+                    );
+                }
+                continue;
+            }
             for c in 0..out.cols {
                 let slot = out.orig_row * 4 + u32::from(out.col + c);
                 let byte = s.m.i32(slot * 4);

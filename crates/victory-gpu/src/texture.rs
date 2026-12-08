@@ -109,6 +109,20 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The frame (+1) a guarded texture was last hashed in on its turn
+    /// ([`hash_once`]). 0: never.
+    turn_hashed: u64,
+}
+
+/// 12-07: a guarded texture the guard saw no write to is hashed on its turn
+/// once that frame, not at each of its refreshes that frame (run 025138: the
+/// 5 MB textures were hashed ~10 times in their turn frame, 40-46 hashes and
+/// 3-5.6 ms of digests a frame, none changed). A write the guard sees still
+/// reads it at once. `VICTORY_TEX_HASH_ONCE=0` or `@tex_hash_once=0`: off.
+fn hash_once() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("VICTORY_TEX_HASH_ONCE").map_or(true, |v| v.trim() != "0"));
+    crate::switch::live_or(crate::switch::LiveFlag::TexHashOnce, env)
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -290,10 +304,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             D3D12_RESOURCE_STATES(state as i32),
         );
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
         before
     });
-    if !first && before.is_none() {
+    let skip_ro = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_SKIP_RO").is_none_or(|v| v != "0"))
+    };
+    const WRITE_STATES: u32 = TARGET_OR_UNORDERED | COPY_DEST | 0x10;
+    if !first && (before.is_none() || (skip_ro && before.is_some_and(|b| b & WRITE_STATES == 0))) {
         return true;
     }
     card_writes(list, placed, to, None);
@@ -420,6 +439,160 @@ pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sy
 /// its own time a frame beside 1,100-1,800 ms of "textures"): it waits.
 /// These say for what.
 pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// 12-07 (`VICTORY_PREP_PARTS=1`): texture refreshes by the way they went,
+/// what part of their time is copying, hashing and detiling, why guarded
+/// textures were hashed, and the textures that took the most time. One
+/// `texture refresh paths` line and one `texture refresh top` line a second.
+pub(crate) mod rstat {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) const ONCE_SKIP: usize = 0;
+    pub(crate) const WATCH_SKIP: usize = 1;
+    pub(crate) const WATCH_READ: usize = 2;
+    pub(crate) const GUARD_SKIP: usize = 3;
+    pub(crate) const PART_SKIP: usize = 4;
+    pub(crate) const PART_READ: usize = 5;
+    pub(crate) const COPY_HASH: usize = 6;
+    pub(crate) const PLACE_HASH: usize = 7;
+    pub(crate) const UNLOCKED: usize = 8;
+    const N: usize = 9;
+    const NAMES: [&str; N] =
+        ["onceSkip", "watchSkip", "watchRead", "guardSkip", "partSkip", "partRead", "copyHash", "placeHash", "unlocked"];
+    /// Per path: count, bytes read, microseconds, detiled (changed).
+    static S: [[AtomicU64; 4]; N] = [const { [const { AtomicU64::new(0) }; 4] }; N];
+    /// Why a guarded texture went on to the hash: guard saw a write, its
+    /// every-eighth-frame turn, hot, no guard answer (unguarded).
+    pub(crate) const WHY_WRITTEN: usize = 0;
+    pub(crate) const WHY_TURN: usize = 1;
+    pub(crate) const WHY_HOT: usize = 2;
+    pub(crate) const WHY_UNGUARDED: usize = 3;
+    static WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// Microseconds of: copy out of title memory, digest, detile, keep_whole.
+    pub(crate) const T_COPY: usize = 0;
+    pub(crate) const T_DIGEST: usize = 1;
+    pub(crate) const T_DETILE: usize = 2;
+    pub(crate) const T_KEEP: usize = 3;
+    static T: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    thread_local! {
+        static PATH: Cell<usize> = const { Cell::new(usize::MAX) };
+        static CHANGED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// By texture start: us, count, detiled, size, w, h, element bytes, block, last path.
+    type Top = HashMap<usize, (u64, u32, u32, usize, u32, u32, u32, u32, usize)>;
+    static TOP: Mutex<Option<Top>> = Mutex::new(None);
+
+    #[inline(always)]
+    pub(crate) fn on() -> bool {
+        crate::prep_parts::on()
+    }
+    #[inline(always)]
+    pub(crate) fn path(p: usize) {
+        if on() {
+            PATH.with(|c| c.set(p));
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn why(w: usize) {
+        if on() {
+            WHY[w].fetch_add(1, Relaxed);
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn changed() {
+        if on() {
+            CHANGED.with(|c| c.set(true));
+        }
+    }
+    /// `f`'s result, its time added to part `t` when on.
+    #[inline(always)]
+    pub(crate) fn timed<R>(t: usize, f: impl FnOnce() -> R) -> R {
+        if !on() {
+            return f();
+        }
+        let s = std::time::Instant::now();
+        let r = f();
+        T[t].fetch_add(s.elapsed().as_micros() as u64, Relaxed);
+        r
+    }
+    pub(crate) fn begin() {
+        PATH.with(|c| c.set(usize::MAX));
+        CHANGED.with(|c| c.set(false));
+    }
+    pub(crate) fn end(start: usize, size: usize, read: usize, us: u64, desc: &victory_formats::texture::Desc) {
+        let p = PATH.with(Cell::get);
+        let ch = CHANGED.with(Cell::get);
+        if p < N {
+            S[p][0].fetch_add(1, Relaxed);
+            S[p][1].fetch_add(read as u64, Relaxed);
+            S[p][2].fetch_add(us, Relaxed);
+            if ch {
+                S[p][3].fetch_add(1, Relaxed);
+            }
+        }
+        if us < 50 {
+            return;
+        }
+        let mut top = TOP.lock().unwrap_or_else(|e| e.into_inner());
+        let e = top.get_or_insert_with(HashMap::new).entry(start).or_insert((
+            0, 0, 0, size, desc.width, desc.height, desc.element_bytes, desc.block, p,
+        ));
+        e.0 += us;
+        e.1 += 1;
+        e.2 += ch as u32;
+        e.8 = p;
+    }
+    pub(crate) fn line(frames: f64) {
+        if !on() || frames <= 0.0 {
+            return;
+        }
+        let mut parts = String::new();
+        let mut all_us = 0.0;
+        for (i, s) in S.iter().enumerate() {
+            let [n, b, us, ch] = s.each_ref().map(|a| a.swap(0, Relaxed) as f64 / frames);
+            all_us += us;
+            if n > 0.0 {
+                parts.push_str(&format!(
+                    " {} {:.0}x/{:.1}MB/{:.2}ms/{:.0}chg;",
+                    NAMES[i],
+                    n,
+                    b / 1048576.0,
+                    us / 1000.0,
+                    ch
+                ));
+            }
+        }
+        let [c, d, dt, k] = T.each_ref().map(|a| a.swap(0, Relaxed) as f64 / 1000.0 / frames);
+        let [ww, wt, wh, wu] = WHY.each_ref().map(|a| a.swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "texture refresh paths per frame (VICTORY_PREP_PARTS=1): all {:.2} ms |{} time: copy {c:.2}, digest {d:.2}, detile {dt:.2}, keepWhole {k:.2} | guarded hashed because: written {ww:.0}, turn {wt:.0}, hot {wh:.0}, unguarded {wu:.0}",
+            all_us / 1000.0,
+            parts
+        );
+        let top = TOP.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(top) = top {
+            let mut v: Vec<_> = top.into_iter().collect();
+            v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            let mut s = String::new();
+            for (start, (us, n, ch, size, w, h, eb, bl, p)) in v.iter().take(8) {
+                s.push_str(&format!(
+                    " [{start:#x} {w}x{h} e{eb}b{bl} {:.1}MB {} {:.2}ms/f {:.1}x/f {:.1}chg/f]",
+                    *size as f64 / 1048576.0,
+                    NAMES.get(*p).copied().unwrap_or("?"),
+                    *us as f64 / 1000.0 / frames,
+                    *n as f64 / frames,
+                    *ch as f64 / frames
+                ));
+            }
+            tracing::info!("texture refresh top (VICTORY_PREP_PARTS=1, {} textures over 50 us):{s}", v.len());
+        }
+    }
+}
 
 /// `f`'s result, its time added to [`REFRESH_WAITS`]' place `slot`.
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
@@ -1412,8 +1585,16 @@ impl Staging {
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
+        let on = rstat::on();
+        if on {
+            rstat::begin();
+        }
         let read = self.refresh_timed();
-        REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let us = whole.elapsed().as_micros() as u64;
+        REFRESH_WAITS[3].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+        if on {
+            rstat::end(self.memory as usize, self.read, read, us, &self.layout.desc);
+        }
         read
     }
 
@@ -1424,17 +1605,20 @@ impl Staging {
         let last = &mut *last;
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
+            rstat::path(rstat::ONCE_SKIP);
             return 0;
         }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                rstat::path(rstat::WATCH_SKIP);
                 return 0;
             }
+            rstat::path(rstat::WATCH_READ);
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                rstat::timed(rstat::T_COPY, || crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false));
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1472,9 +1656,26 @@ impl Staging {
             }
             let hot = hot_textures() && frame < last.hot_until;
             if unwritten && !turn && !hot {
+                rstat::path(rstat::GUARD_SKIP);
                 return 0;
             }
+            if unwritten && !hot && hash_once() {
+                if last.turn_hashed == frame + 1 {
+                    rstat::path(rstat::GUARD_SKIP);
+                    return 0;
+                }
+                last.turn_hashed = frame + 1;
+            }
+            rstat::why(if !unwritten {
+                rstat::WHY_WRITTEN
+            } else if turn {
+                rstat::WHY_TURN
+            } else {
+                rstat::WHY_HOT
+            });
             blind = unwritten;
+        } else if !alone {
+            rstat::why(rstat::WHY_UNGUARDED);
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1495,6 +1696,7 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
+                rstat::path(rstat::UNLOCKED);
                 return self.refresh_unlocked(last, size);
             };
             mapped
@@ -1511,14 +1713,16 @@ impl Staging {
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
             if last.partial.is_some_and(|at| frame < at + 30) {
+                rstat::path(rstat::PART_SKIP);
                 return 0;
             }
+            rstat::path(rstat::PART_READ);
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
+                rstat::timed(rstat::T_COPY, || crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false));
+                let hash = rstat::timed(rstat::T_DIGEST, || digest(read));
                 if last.hash == Some(hash) {
                     return false;
                 }
@@ -1539,8 +1743,9 @@ impl Staging {
             return size;
         }
         if through_copy() {
+            rstat::path(rstat::COPY_HASH);
             return with_title(self.memory, size, |tiled| {
-                let hash = digest(tiled);
+                let hash = rstat::timed(rstat::T_DIGEST, || digest(tiled));
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -1558,7 +1763,8 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = digest(tiled);
+        rstat::path(rstat::PLACE_HASH);
+        let hash = rstat::timed(rstat::T_DIGEST, || digest(tiled));
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -1583,10 +1789,10 @@ impl Staging {
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
-            if !crate::host::read_into(self.memory, read) {
+            if !rstat::timed(rstat::T_COPY, || crate::host::read_into(self.memory, read)) {
                 return false;
             }
-            let hash = digest(read);
+            let hash = rstat::timed(rstat::T_DIGEST, || digest(read));
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 self.detile(read);
@@ -1651,6 +1857,10 @@ impl Staging {
     /// into memory of ours (the staging buffer is the card's to read, slow
     /// for the processor).
     fn keep_whole(&self, tiled: &[u8]) {
+        rstat::timed(rstat::T_KEEP, || self.keep_whole_inner(tiled));
+    }
+
+    fn keep_whole_inner(&self, tiled: &[u8]) {
         if !crate::texstore::on()
             || self.first != 0
             || self.level0 != 0
@@ -1674,6 +1884,11 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        rstat::changed();
+        rstat::timed(rstat::T_DETILE, || self.detile_inner(tiled));
+    }
+
+    fn detile_inner(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step

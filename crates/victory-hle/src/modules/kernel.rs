@@ -487,10 +487,174 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     } else {
         priority
     };
+    #[cfg(windows)]
+    if thread == (-2isize as *mut c_void) && victory_gpu::denormals_on() {
+        enable_ftz_daz_current_thread();
+    }
     #[cfg(not(windows))]
     let _ = (asked, HIGHEST);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+}
+
+/// Sets x86_64 SSE Flush-To-Zero (FTZ, bit 15 = `0x8000`) and Denormals-Are-Zero
+/// (DAZ, bit 6 = `0x0040`) in MXCSR on the calling thread, matching Xbox Series
+/// console denormal handling (ported from `larp-gtx-edition`, GPL-3, commit
+/// `e97fe39`, `crates/larp-hle/src/modules/placement.rs`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn read_mxcsr() -> u32 {
+    let mut csr: u32 = 0;
+    // SAFETY: reads the calling thread's MXCSR control/status register on x86_64.
+    unsafe {
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+    }
+    csr
+}
+
+#[inline]
+pub fn enable_ftz_daz_current_thread() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const MXCSR_FTZ_DAZ: u32 = 0x8040;
+        let csr = read_mxcsr();
+        if csr & MXCSR_FTZ_DAZ != MXCSR_FTZ_DAZ {
+            let next = csr | MXCSR_FTZ_DAZ;
+            // SAFETY: writes FTZ|DAZ bits into the calling thread's MXCSR on x86_64.
+            unsafe {
+                core::arch::asm!("ldmxcsr [{}]", in(reg) &next, options(nostack, preserves_flags));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct DenormalsTrampolineCtx {
+    start: unsafe extern "system" fn(*mut c_void) -> u32,
+    param: *mut c_void,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn denormals_thread_trampoline(ctx: *mut c_void) -> u32 {
+    // SAFETY: `ctx` was created with `Box::into_raw` in `CreateThread` below.
+    let boxed = unsafe { Box::from_raw(ctx.cast::<DenormalsTrampolineCtx>()) };
+    enable_ftz_daz_current_thread();
+    // SAFETY: invoking the title's own thread start routine and parameter.
+    unsafe { (boxed.start)(boxed.param) }
+}
+
+/// Wraps title thread creation so that when `VICTORY_DENORMALS=1` / `@denormals=1`
+/// is active (default OFF), each spawned title thread enables FTZ|DAZ
+/// (`MXCSR |= 0x8040`) before running title code (ported from `larp-gtx-edition`,
+/// GPL-3, commit `e97fe39`, `crates/larp-hle/src/modules/placement.rs`).
+/// When OFF (default), forwards directly to Windows `CreateThread` with no trampoline.
+pub extern "system" fn CreateThread(
+    thread_attributes: *const c_void,
+    stack_size: usize,
+    start_address: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+    parameter: *mut c_void,
+    creation_flags: u32,
+    thread_id: *mut u32,
+) -> *mut c_void {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::System::Threading::CreateThread as HostCreateThread;
+        if victory_gpu::denormals_on()
+            && let Some(start) = start_address
+        {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!("title threads enabling FTZ|DAZ (MXCSR |= 0x8040, VICTORY_DENORMALS=1)");
+            });
+            let ctx = Box::into_raw(Box::new(DenormalsTrampolineCtx { start, param: parameter }));
+            // SAFETY: forwarding title's `CreateThread` arguments with our trampoline.
+            let handle = unsafe {
+                HostCreateThread(
+                    thread_attributes.cast::<SECURITY_ATTRIBUTES>(),
+                    stack_size,
+                    Some(denormals_thread_trampoline),
+                    ctx.cast(),
+                    creation_flags,
+                    thread_id,
+                )
+            };
+            if handle.is_null() {
+                // SAFETY: thread was never started; reclaim context box to avoid leak.
+                unsafe { drop(Box::from_raw(ctx)) };
+            }
+            return handle;
+        }
+        // SAFETY: direct pass-through to host `CreateThread`.
+        unsafe {
+            HostCreateThread(
+                thread_attributes.cast::<SECURITY_ATTRIBUTES>(),
+                stack_size,
+                start_address,
+                parameter,
+                creation_flags,
+                thread_id,
+            )
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (thread_attributes, stack_size, start_address, parameter, creation_flags, thread_id);
+        std::ptr::null_mut()
+    }
+}
+
+#[inline]
+fn effective_disable_priority_boost(disable: i32, keep_boost: bool) -> i32 {
+    if keep_boost && disable != 0 { 0 } else { disable }
+}
+
+/// Keeps Windows wake-up priority boost enabled when the title tries to disable
+/// it (`disable_priority_boost != 0`) while `VICTORY_PRIORITY_BOOST=1` /
+/// `@priority_boost=1` is active (default OFF; ported from `larp-gtx-edition`,
+/// GPL-3, commit `e97fe39`, `crates/larp-hle/src/modules/placement.rs`).
+pub extern "system" fn SetThreadPriorityBoost(thread: *mut c_void, disable_priority_boost: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let keep_boost = victory_gpu::priority_boost_on();
+        if keep_boost && disable_priority_boost != 0 {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!("keeping Windows thread priority boost enabled (VICTORY_PRIORITY_BOOST=1)");
+            });
+        }
+        let disable = effective_disable_priority_boost(disable_priority_boost, keep_boost);
+        // SAFETY: forwarding title's thread handle to host `SetThreadPriorityBoost`.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadPriorityBoost(thread, disable) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (thread, disable_priority_boost);
+        1
+    }
+}
+
+/// Process-wide counterpart to [`SetThreadPriorityBoost`] (`VICTORY_PRIORITY_BOOST=1`,
+/// default OFF; ported from `larp-gtx-edition`, GPL-3, commit `e97fe39`).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable_priority_boost: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        mod host {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                pub fn SetProcessPriorityBoost(process: *mut std::ffi::c_void, disable: i32) -> i32;
+            }
+        }
+        let keep_boost = victory_gpu::priority_boost_on();
+        let disable = effective_disable_priority_boost(disable_priority_boost, keep_boost);
+        // SAFETY: forwarding title's process handle to host `SetProcessPriorityBoost`.
+        unsafe { host::SetProcessPriorityBoost(process, disable) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (process, disable_priority_boost);
+        1
+    }
 }
 
 /// `GROUP_AFFINITY`.
@@ -572,6 +736,9 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadPriorityBoost),
+            hle_export!(SetProcessPriorityBoost),
+            hle_export!(CreateThread),
             hle_export!(SetThreadGroupAffinity),
         ],
     }
@@ -820,6 +987,54 @@ mod tests {
         assert_eq!(cap1, [-15, -1, 0, 1, 1, 15]);
         let cap2: Vec<i32> = [-15, -1, 0, 1, 2, 15].into_iter().map(|p| cap_title_priority(p, 2)).collect();
         assert_eq!(cap2, [-15, -1, 0, 1, 2, 15]);
+    }
+
+    #[test]
+    fn priority_boost_override_only_changes_disable_when_enabled() {
+        assert_eq!(effective_disable_priority_boost(0, false), 0);
+        assert_eq!(effective_disable_priority_boost(1, false), 1);
+        assert_eq!(effective_disable_priority_boost(0, true), 0);
+        assert_eq!(effective_disable_priority_boost(1, true), 0);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn denormals_trampoline_sets_ftz_daz_on_spawned_thread_only() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            CreateThread as HostCreateThread, INFINITE, WaitForSingleObject,
+        };
+        unsafe extern "system" fn read_csr(out: *mut c_void) -> u32 {
+            let csr = read_mxcsr();
+            // SAFETY: valid stack pointer owned by caller until join.
+            unsafe { *out.cast::<u32>() = csr };
+            0
+        }
+        let caller_before = read_mxcsr();
+        let mut child_csr = 0u32;
+        let ctx = Box::into_raw(Box::new(DenormalsTrampolineCtx {
+            start: read_csr,
+            param: (&raw mut child_csr).cast(),
+        }));
+        // SAFETY: spawning a short-lived thread with our trampoline and waiting for completion.
+        let handle = unsafe {
+            HostCreateThread(
+                std::ptr::null(),
+                0,
+                Some(denormals_thread_trampoline),
+                ctx.cast(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!handle.is_null());
+        unsafe {
+            WaitForSingleObject(handle, INFINITE);
+            CloseHandle(handle);
+        }
+        let caller_after = read_mxcsr();
+        assert_eq!(child_csr & 0x8040, 0x8040, "child thread must have FTZ|DAZ set");
+        assert_eq!(caller_after, caller_before, "caller thread MXCSR must remain untouched");
     }
 
     #[test]
