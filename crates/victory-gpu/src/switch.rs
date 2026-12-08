@@ -158,10 +158,28 @@ pub(crate) enum LiveFlag {
     // dedicated eviction, transient-OOM texture retry, and small face/head
     // texture admission reserve; `VICTORY_VRAM_4GB_GUARD`, auto-ON <= 4.5 GiB).
     Vram4gbGuard = 66,
+    // FORKS-SWEEP (ReVIctory 843b15e): preserve `let_go_idle` sweep cursor on early exit.
+    SweepCursorFix = 67,
+    // FORKS-SWEEP (larp-amd PR #323 / 40a2ad9): semaphore cap on concurrent archive file reads.
+    DstorageFileReads = 68,
+    // FORKS-SWEEP (DanShag/deVIant 52d90c3): upgrade 0x14 point-mip bilinear static samplers to 0x15.
+    LutSamplerFix = 69,
+    // FORKS-SWEEP (ReVIctory PR #227 / d0c1851): skip the 9 strand-hair shaders on NVIDIA hosts.
+    SkipStrandHair = 70,
+    // FORKS-SWEEP (Darner bc1fc80 / larpcity 81f6c0e): whole-group-fits indirect clamp fast path.
+    ClampFits = 71,
+    // FORKS-SWEEP (larp-gtx-edition e97fe39): update square depth-only shadow maps every other frame.
+    HalfShadow = 72,
+    // FORKS-SWEEP (Nextena 4ad8d05): Tier-1 hardware VRS (2x1/2x2) on 3D color+depth passes.
+    VrsTier1 = 73,
+    // FORKS-SWEEP (Darner 1712fee / larpcity 6308c71): tiered WDDM SetResidencyPriority.
+    ResidencyPriority = 74,
+    // FORKS-SWEEP (Nextena b0c73bd): back off futile 1 s pressure trims for 10 s.
+    TrimBackoff = 75,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 67;
+const LIVE_COUNT: usize = 76;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -232,6 +250,15 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("tex_turn_spread", LiveFlag::TexTurnSpread),
     ("tex_pace", LiveFlag::TexPace),
     ("vram_4gb_guard", LiveFlag::Vram4gbGuard),
+    ("sweep_cursor_fix", LiveFlag::SweepCursorFix),
+    ("dstorage_file_reads", LiveFlag::DstorageFileReads),
+    ("lut_sampler_fix", LiveFlag::LutSamplerFix),
+    ("skip_strand_hair", LiveFlag::SkipStrandHair),
+    ("clamp_fits", LiveFlag::ClampFits),
+    ("half_shadow", LiveFlag::HalfShadow),
+    ("vrs_tier1", LiveFlag::VrsTier1),
+    ("residency_priority", LiveFlag::ResidencyPriority),
+    ("trim_backoff", LiveFlag::TrimBackoff),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.
@@ -741,6 +768,19 @@ macro_rules! live_off {
         static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         let env_ov = *ENV.get_or_init(|| $crate::switch::env_override($env));
         $crate::switch::resolve_live($flag, env_ov)
+    }};
+}
+
+/// Live-overridable default-ON switch: checks `@<key>` in `skip.txt`, then
+/// cached `VICTORY_<ENV>` env var (ON unless `"0"`), else `true`.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! live_on {
+    ($flag:expr, $env:literal) => {{
+        static ENV_DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let default = *ENV_DEFAULT.get_or_init(|| std::env::var_os($env).is_none_or(|v| v != "0"));
+        $crate::switch::live_or($flag, default)
     }};
 }
 

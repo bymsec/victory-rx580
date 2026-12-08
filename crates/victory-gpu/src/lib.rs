@@ -245,6 +245,21 @@ pub fn audio_enabled() -> bool {
     })
 }
 
+/// Live toggle for concurrent DirectStorage archive read capping
+/// (`@dstorage_file_reads=0|1`, startup default ON if `VICTORY_DSTORAGE_FILE_READS`
+/// is `1..=64`, else OFF).
+#[cfg(windows)]
+pub fn dstorage_file_reads_on() -> bool {
+    static ENV_DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let default = *ENV_DEFAULT.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_FILE_READS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .is_some_and(|n| (1..=64).contains(&n))
+    });
+    switch::live_or(switch::LiveFlag::DstorageFileReads, default)
+}
+
 /// CPU-count-derived worker thread profile (`VICTORY_CPU_PROFILE=1`; default OFF).
 #[cfg(windows)]
 pub use cores::{CpuProfile, cpu_profile};

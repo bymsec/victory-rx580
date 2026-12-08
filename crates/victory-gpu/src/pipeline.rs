@@ -655,6 +655,35 @@ fn skipped_shader(p: &Pipeline) -> Option<(&str, u32)> {
     p.shaders.iter().find_map(|shader| Some((shader.hash.as_str(), *skips.get(&shader.hash)?)))
 }
 
+/// Strand-hair shaders (`VS_HairStrandGeometry` x6, `PS_HairStrandGBuffer` x2,
+/// `PS_HairStrandVBuffer` x1): live opt-in skip on NVIDIA hosts via
+/// `@skip_strand_hair=1` (startup default `VICTORY_SKIP_STRAND_HAIR=1`, default
+/// OFF; AMD hosts untouched).
+/// CREDITS: ReTerryDavis/ReVIctory PR #227 (commit d0c1851, GPL-3).
+#[cfg(windows)]
+const STRAND_HAIR_SHADERS: [&str; 9] = [
+    "f9f378aa4d487320",
+    "e38865315b050ed9",
+    "643101624bd14159",
+    "1df91ec81a678fd0",
+    "ae6c164eea5aa84b",
+    "43cfb5b69105e332",
+    "0ce887704e52e51d",
+    "4454eab1bf64eca9",
+    "2d0cace65bc05bb2",
+];
+
+#[cfg(windows)]
+fn skip_strand_hair_on() -> bool {
+    if !crate::live_off!(crate::switch::LiveFlag::SkipStrandHair, "VICTORY_SKIP_STRAND_HAIR") {
+        return false;
+    }
+    static IS_NV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_NV.get_or_init(|| {
+        crate::host::host().is_some_and(|h| crate::indirect::nvidia(&h.device))
+    })
+}
+
 /// Whether what `this` draws or dispatches is left out (see [`SKIPS`]) this
 /// frame. The answer is kept on the pipeline for as long as the hashes stay
 /// the same: 1 in the lowest four bits where it runs always, else one frame
@@ -662,8 +691,17 @@ fn skipped_shader(p: &Pipeline) -> Option<(&str, u32)> {
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     use std::sync::atomic::Ordering;
+    if this.is_null() {
+        return false;
+    }
     let read = skips_read();
-    if read == 0 || this.is_null() {
+    if skip_strand_hair_on() {
+        let p = pipeline(this);
+        if p.shaders.iter().any(|s| STRAND_HAIR_SHADERS.contains(&s.hash.as_str())) {
+            return true;
+        }
+    }
+    if read == 0 {
         return false;
     }
     let p = pipeline(this);

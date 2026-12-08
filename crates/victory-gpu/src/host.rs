@@ -638,6 +638,15 @@ pub(crate) fn is_nvidia_adapter() -> bool {
     HOST_VENDOR.load(Ordering::Relaxed) == 0x10de
 }
 
+/// Hardware Variable Rate Shading tier (`D3D12_OPTIONS6::VariableShadingRateTier`,
+/// 0 = unsupported, 1 = Tier 1, 2 = Tier 2). Used to gate `@vrs_tier1`.
+static HOST_VRS_TIER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+pub(crate) fn host_vrs_tier() -> u8 {
+    HOST_VRS_TIER.load(Ordering::Relaxed)
+}
+
 /// Whether the host GPU has a max wave size of 32 (NVIDIA).
 #[inline]
 pub(crate) fn is_wave32_host() -> bool {
@@ -866,9 +875,33 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    // Back off futile pressure trim storms for 10 s when shared GPU memory
+    // stays high and trimming freed nothing (`@trim_backoff=0` or
+    // `VICTORY_TRIM_BACKOFF=0` restores legacy every-second trimming; default ON).
+    // Never suppresses trims when `critical_commit()` is true.
+    // CREDITS: xSavunBeyHD/Nextena commit b0c73bd (GPL-3).
+    let trim_backoff = crate::live_on!(crate::switch::LiveFlag::TrimBackoff, "VICTORY_TRIM_BACKOFF");
+    static FUTILE_TRIM_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const FUTILE_BACKOFF_MS: u64 = 10_000;
+    const FUTILE_MIN_FREED_BYTES: u64 = 32 << 20;
+    let critical = crate::residency::critical_commit();
+    let backed_off = trim_backoff && !critical && now < FUTILE_TRIM_UNTIL_MS.load(Ordering::Relaxed);
+    if crate::residency::pressured() && !backed_off {
+        let before_shared = host().and_then(|h| h.video_memory()).map_or(0, |[_, _, _, s]| s);
         trim_spare_chunks();
         crate::texback::trim_spare();
+        if trim_backoff && !critical && crate::residency::shared_pressured() {
+            let after_shared = host().and_then(|h| h.video_memory()).map_or(before_shared, |[_, _, _, s]| s);
+            if before_shared.saturating_sub(after_shared) < FUTILE_MIN_FREED_BYTES {
+                let was = FUTILE_TRIM_UNTIL_MS.swap(now + FUTILE_BACKOFF_MS, Ordering::Relaxed);
+                if was <= now {
+                    tracing::info!(
+                        shared_mib = after_shared >> 20,
+                        "pressure trim freed <32 MiB shared GPU memory: backing off for 10 s (@trim_backoff=0 disables)"
+                    );
+                }
+            }
+        }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -1532,6 +1565,16 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // Query hardware VRS tier for opt-in Tier-1 VRS (`@vrs_tier1` / `VICTORY_VRS`).
+        let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o6).cast(), size_of_val(&o6) as u32)
+            .is_ok()
+        {
+            let tier = o6.VariableShadingRateTier.0 as u8;
+            HOST_VRS_TIER.store(tier, Ordering::Relaxed);
+            tracing::info!(tier, "host Variable Rate Shading tier");
+        }
         let mut opt7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
         let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
             HighestShaderModel: D3D_SHADER_MODEL_6_6,
@@ -1943,6 +1986,8 @@ pub(crate) struct HostList {
     /// currently left in `INDIRECT_ARGUMENT` state; restored to
     /// `UNORDERED_ACCESS` before reuse or on `close()`.
     emu_meta_indirect: std::sync::atomic::AtomicU8,
+    /// Current hardware VRS shading rate mirrored on this list (`D3D12_SHADING_RATE.0 as u8`).
+    vrs_rate: std::sync::atomic::AtomicU8,
     /// Whether a shader/UAV write occurred since the last global UAV barrier (`VICTORY_PRECISE_BARRIERS`).
     uav_dirty: std::sync::atomic::AtomicBool,
     /// Whether any GPU work (including read-only draws/copies/clears) occurred since the last global UAV barrier.
@@ -6528,6 +6573,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 emu_in_srv: AtomicU16::new(0),
                 emu_meta_indirect: std::sync::atomic::AtomicU8::new(0),
+                vrs_rate: std::sync::atomic::AtomicU8::new(0),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
                 work_dirty: std::sync::atomic::AtomicBool::new(true),
                 coming: Mutex::default(),
@@ -9992,6 +10038,7 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.emu_in_srv.store(0, Ordering::Relaxed);
         self.emu_meta_indirect.store(0, Ordering::Relaxed);
+        self.vrs_rate.store(0, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
         self.work_dirty.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -10043,6 +10090,26 @@ impl HostList {
     pub(crate) fn clear_gpu_dirty(&self) {
         self.uav_dirty.store(false, Ordering::Relaxed);
         self.work_dirty.store(false, Ordering::Relaxed);
+    }
+
+    /// Sets Tier-1 hardware Variable Rate Shading on this list when the host
+    /// adapter supports `D3D12_VARIABLE_SHADING_RATE_TIER_1` or higher.
+    /// Zero-cost no-op on GPUs without HW VRS (Polaris, Pascal) or when
+    /// `rate` is already bound on this list.
+    /// CREDITS: xSavunBeyHD/Nextena commit 4ad8d05 (GPL-3).
+    pub(crate) fn set_vrs_rate(&self, rate: D3D12_SHADING_RATE) {
+        if host_vrs_tier() == 0 {
+            return;
+        }
+        let encoded = rate.0 as u8;
+        if self.vrs_rate.load(Ordering::Relaxed) == encoded {
+            return;
+        }
+        if let Ok(list5) = self.list.cast::<ID3D12GraphicsCommandList5>() {
+            // SAFETY: open command list on a Tier 1+ VRS device; combiners null for Tier 1.
+            unsafe { list5.RSSetShadingRate(rate, None) };
+            self.vrs_rate.store(encoded, Ordering::Relaxed);
+        }
     }
 
     /// Whether a shader/UAV write may need ordering.
@@ -13520,7 +13587,12 @@ impl Host {
             made = create(&mut buffer);
         }
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    set_residency_priority(&self.device, b, D3D12_RESIDENCY_PRIORITY_LOW);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -13578,13 +13650,40 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let b = buffer?;
+                set_residency_priority(&self.device, &b, D3D12_RESIDENCY_PRIORITY_LOW);
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
         }
+    }
+}
+
+/// Applies tiered WDDM residency priority via `ID3D12Device1::SetResidencyPriority`
+/// when live `@residency_priority=1` (startup default `VICTORY_RESIDENCY_PRIORITY`,
+/// default OFF). Zero-cost no-op when OFF or on devices without `ID3D12Device1`.
+/// CREDITS: TrustNo1/Darner commit 1712fee / larpcity/larp commit 6308c71 (GPL-3).
+pub(crate) fn set_residency_priority(
+    device: &ID3D12Device,
+    resource: &ID3D12Resource,
+    priority: D3D12_RESIDENCY_PRIORITY,
+) {
+    if !crate::live_off!(
+        crate::switch::LiveFlag::ResidencyPriority,
+        "VICTORY_RESIDENCY_PRIORITY"
+    ) {
+        return;
+    }
+    if let (Ok(dev1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) {
+        let objects = [Some(pageable)];
+        let priorities = [priority];
+        // SAFETY: live device1 and pageable resource; count is 1.
+        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
     }
 }
 
@@ -15167,6 +15266,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            set_residency_priority(&self.device, b, D3D12_RESIDENCY_PRIORITY_HIGH);
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
         match made {

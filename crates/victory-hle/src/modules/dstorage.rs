@@ -1614,6 +1614,65 @@ static READING: AtomicU64 = AtomicU64::new(0);
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
 
+/// Limits concurrent archive reads independently of the workers that decode
+/// them (live `@dstorage_file_reads=0|1`, startup count from
+/// `VICTORY_DSTORAGE_FILE_READS=<1..=64>`, default 1 when toggled ON live,
+/// default OFF unless env is set to `1..=64`). Keeps the unlimited read path
+/// intact whenever disabled.
+/// CREDITS: iceboerg00/larp-amd PR #323 (PotatoOfDoom, commit 40a2ad9, GPL-3).
+struct FileReadLimit {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl FileReadLimit {
+    fn acquire(&self) -> FileReadPermit<'_> {
+        let available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        let mut available = self
+            .ready
+            .wait_while(available, |n| *n == 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *available -= 1;
+        FileReadPermit(self)
+    }
+}
+
+struct FileReadPermit<'a>(&'a FileReadLimit);
+
+impl Drop for FileReadPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.available.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+fn file_read_limit() -> Option<&'static FileReadLimit> {
+    #[cfg(windows)]
+    if !victory_gpu::dstorage_file_reads_on() {
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        static LIMIT: OnceLock<FileReadLimit> = OnceLock::new();
+        Some(LIMIT.get_or_init(|| {
+            let reads = std::env::var("VICTORY_DSTORAGE_FILE_READS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| (1..=64).contains(n))
+                .unwrap_or(1);
+            tracing::info!(reads, "dstorage: concurrent archive reads limited (@dstorage_file_reads)");
+            FileReadLimit {
+                available: Mutex::new(reads),
+                ready: Condvar::new(),
+            }
+        }))
+    }
+}
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
@@ -1621,6 +1680,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    let _permit = file_read_limit().map(FileReadLimit::acquire);
     // SAFETY: a file object we created; the title keeps it open.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state

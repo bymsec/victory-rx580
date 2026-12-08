@@ -2752,6 +2752,9 @@ impl State {
         self.host_targets = Some(now);
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        if crate::host::host_vrs_tier() > 0 && (rtvs.is_empty() || dsv.is_none()) {
+            list.set_vrs_rate(D3D12_SHADING_RATE_1X1);
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -3275,6 +3278,30 @@ impl State {
             self.host_pipeline = pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, pso, &p.root);
+        }
+        // Tier-1 hardware VRS (`@vrs_tier1=0|1`, startup default `VICTORY_VRS=1`
+        // for 2x1 or `=2` for 2x2, default OFF). Applied only on 3D color+depth
+        // non-rect passes on Tier 1+ GPUs; always resets to 1x1 on UI/HUD or
+        // when `@vrs_tier1=0`.
+        // CREDITS: xSavunBeyHD/Nextena commit 4ad8d05 (GPL-3).
+        if !compute && crate::host::host_vrs_tier() > 0 {
+            let vrs_on = crate::live_off!(crate::switch::LiveFlag::VrsTier1, "VICTORY_VRS");
+            let rate = if vrs_on && !self.targets.is_empty() && self.depth != 0 && !p.rects {
+                static AGGRESSIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *AGGRESSIVE.get_or_init(|| {
+                    std::env::var("VICTORY_VRS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u8>().ok())
+                        .is_some_and(|m| m >= 2)
+                }) {
+                    D3D12_SHADING_RATE_2X2
+                } else {
+                    D3D12_SHADING_RATE_2X1
+                }
+            } else {
+                D3D12_SHADING_RATE_1X1
+            };
+            list.set_vrs_rate(rate);
         }
         for stage in &p.stages {
             if !self.bind_stage(
@@ -5881,9 +5908,28 @@ impl State {
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
+    /// Whether half-rate shadow-map updates (`@half_shadow=1`, startup default
+    /// `VICTORY_HALF_SHADOW=1`, default OFF) skip this draw on odd frames when
+    /// only a square depth-only shadow map (`width == height >= 256`) is bound.
+    /// CREDITS: spoffer/larp-gtx-edition commit e97fe39 (Ozan Balci, GPL-3).
+    fn skip_half_shadow(&self) -> bool {
+        if !crate::live_off!(crate::switch::LiveFlag::HalfShadow, "VICTORY_HALF_SHADOW") {
+            return false;
+        }
+        if (crate::frame::current() & 1) == 0 || !self.targets.is_empty() || self.depth == 0 {
+            return false;
+        }
+        let Some(texture) = crate::resource::host_resource(self.depth as This) else {
+            return false;
+        };
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { texture.GetDesc() };
+        desc.Width >= 256 && desc.Width == u64::from(desc.Height)
+    }
+
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
-        if crate::draw_map::skip_draw() {
+        if crate::draw_map::skip_draw() || self.skip_half_shadow() {
             return;
         }
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -7197,7 +7243,7 @@ impl State {
     ) {
         let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecDrawIndexed);
         self.clear_window(list);
-        if crate::draw_map::skip_draw() {
+        if crate::draw_map::skip_draw() || self.skip_half_shadow() {
             return;
         }
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -7329,7 +7375,7 @@ impl State {
     ) {
         let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecDrawIndexed);
         self.clear_window(list);
-        if crate::draw_map::skip_draw() {
+        if crate::draw_map::skip_draw() || self.skip_half_shadow() {
             return;
         }
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -7553,8 +7599,8 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        // The skip test (`crate::draw_map::skip_draw`): draws only.
-        if kind != DISPATCH && crate::draw_map::skip_draw() {
+        // The skip test (`crate::draw_map::skip_draw`) and half-rate shadows (`@half_shadow`): draws only.
+        if kind != DISPATCH && (crate::draw_map::skip_draw() || self.skip_half_shadow()) {
             return true;
         }
         #[cfg(feature = "diagnostics")]

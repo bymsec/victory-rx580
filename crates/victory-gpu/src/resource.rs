@@ -2812,10 +2812,14 @@ pub(crate) fn let_go_idle() -> bool {
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+    // Preserve sweep cursor across early exits / budget caps (`@sweep_cursor_fix=0`
+    // or `VICTORY_SWEEP_CURSOR_FIX=0` restores legacy reset; default ON).
+    // CREDITS: ReTerryDavis/ReVIctory commit 843b15e (GPL-3).
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+    let cursor_fix = crate::live_on!(crate::switch::LiveFlag::SweepCursorFix, "VICTORY_SWEEP_CURSOR_FIX");
     let part = if most != u64::MAX {
         0
     } else if whole || idle_ms < 60_000 {
@@ -2825,18 +2829,31 @@ pub(crate) fn let_go_idle() -> bool {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut next_from = 0usize;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if safe_show {
             if dedicated_bytes >= most && l0_bytes >= l0_most {
+                if cursor_fix && part == PART {
+                    next_from = at;
+                }
                 break;
             }
         } else if bytes >= most {
+            if cursor_fix && part == PART {
+                next_from = at;
+            }
             break;
         }
         looked += 1;
         if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            if cursor_fix {
+                if looked == PART {
+                    next_from = at + 1;
+                }
+            } else {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            }
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -2905,6 +2922,9 @@ pub(crate) fn let_go_idle() -> bool {
             }
             crate::host::retire(host);
         }
+    }
+    if cursor_fix && part == PART {
+        FROM.store(next_from, Relaxed);
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -3383,6 +3403,7 @@ fn host_texture_as(
                 // textures while earlier submissions may still run.
                 crate::pool::made_now(&t);
             }
+            crate::host::set_residency_priority(&host.device, &t, D3D12_RESIDENCY_PRIORITY_LOW);
             crate::host::name(&t, || {
                 format!("texture {}x{} f{} flags {:#x} (L0)", d.width, d.height, d.format, d.flags)
             });
@@ -3460,6 +3481,14 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if !reserved {
+            let prio = if fills(desc) {
+                D3D12_RESIDENCY_PRIORITY_NORMAL
+            } else {
+                D3D12_RESIDENCY_PRIORITY_HIGH
+            };
+            crate::host::set_residency_priority(&host.device, t, prio);
+        }
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });

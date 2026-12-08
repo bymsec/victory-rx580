@@ -647,6 +647,22 @@ fn format_state(g: &GraphicsState, depth_bounds: bool) -> String {
     )
 }
 
+/// Whether point-mip bilinear static samplers (`D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT`,
+/// `0x14`) are upgraded to trilinear (`0x15`) to eliminate 3D color-grading LUT banding
+/// (live `@lut_sampler_fix=0|1`, startup default `VICTORY_LUT_SAMPLER_FIX=1`, default OFF).
+/// CREDITS: DanShag/deVIant commit 52d90c3 (GPL-3).
+fn lut_sampler_fix_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::LutSamplerFix, "VICTORY_LUT_SAMPLER_FIX")
+}
+
+fn host_static_sampler_filter(filter: u32, upgrade_point_mip_bilinear: bool) -> u32 {
+    if upgrade_point_mip_bilinear && filter == 0x14 {
+        0x15
+    } else {
+        filter
+    }
+}
+
 fn add_stage_bindings(
     shader: &Arc<Shader>,
     visibility: D3D12_SHADER_VISIBILITY,
@@ -734,9 +750,14 @@ fn add_stage_bindings(
             });
         }
     }
+    let lut_sampler_fix = lut_sampler_fix_on();
     for (n, s) in t.static_samplers.iter().enumerate() {
+        let filter = host_static_sampler_filter(
+            s.filter_for_host(aniso_point_mip_supported),
+            lut_sampler_fix,
+        );
         samplers.push(D3D12_STATIC_SAMPLER_DESC {
-            Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+            Filter: D3D12_FILTER(filter as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
@@ -2479,5 +2500,15 @@ mod tests {
         assert!(clean2.RenderTarget[0].BlendEnable.as_bool());
         assert!(clean2.RenderTarget[1].BlendEnable.as_bool());
         assert!(!clean2.RenderTarget[2].BlendEnable.as_bool());
+    }
+
+    #[test]
+    fn host_static_sampler_filter_upgrades_point_mip_bilinear() {
+        assert_eq!(host_static_sampler_filter(0x14, true), 0x15);
+        assert_eq!(host_static_sampler_filter(0x14, false), 0x14);
+        for other in [0x00, 0x15, 0x54, 0x55, 0x94, 0x114, 0x194] {
+            assert_eq!(host_static_sampler_filter(other, true), other);
+            assert_eq!(host_static_sampler_filter(other, false), other);
+        }
     }
 }

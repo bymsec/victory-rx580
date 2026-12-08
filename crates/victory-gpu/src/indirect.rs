@@ -91,6 +91,7 @@ static const uint GROUPS = 1u << 20;
 // crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 [RootSignature(RS)]
@@ -174,6 +175,79 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
+        all_fit = 0u;
+#if FITS
+        uint total = 0u;
+        uint biggest_fast = 0u;
+        for (uint j0 = 0; j0 < n; j0++) {
+            uint c = costs[j0];
+            biggest_fast = max(biggest_fast, c);
+            total = (total > BUDGET || BUDGET - total < c) ? (BUDGET + 1u) : (total + c);
+        }
+        uint before;
+        budget.InterlockedOr(0, 0, before);
+        bool charged_whole = false;
+        if (total <= BUDGET) {
+            [allow_uav_condition]
+            while (before <= BUDGET - total) {
+                if (total == 0u) {
+                    charged_whole = true;
+                    break;
+                }
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, before + total, prev);
+                if (prev == before) {
+                    charged_whole = true;
+                    break;
+                }
+                before = prev;
+            }
+        }
+        if (charged_whole) {
+            all_fit = 1u;
+            if (biggest_fast >= (1u << 22)) {
+                uint told;
+                budget.InterlockedMax(16, biggest_fast, told);
+            }
+        } else {
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            uint at = before;
+            uint refused = 0;
+            uint biggest = 0;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                    biggest = max(biggest, c);
+                }
+                fits[k] = fit;
+            }
+            uint told;
+            if (refused > 0) {
+                budget.InterlockedAdd(12, refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
+        }
+#else
         // What the records charge, from `before` on, in lane order: a
         // record that does not fit whole runs empty and takes the rest
         // (`rest`).
@@ -218,6 +292,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (biggest >= (1u << 22)) {
             budget.InterlockedMax(16, biggest, told);
         }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && kind > 2 && n > 0) {
@@ -228,7 +303,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
-    bool over = fits[gi] == 0;
+    bool over = all_fit == 0u && fits[gi] == 0;
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -288,22 +363,33 @@ unsafe impl Send for Clamp {}
 // SAFETY: as above.
 unsafe impl Sync for Clamp {}
 
+/// Whole-group-fits fast path in the indirect argument clamp shader
+/// (live `@clamp_fits=0|1`, startup default `VICTORY_CLAMP_FITS=1`, default OFF).
+/// Keeps both plain (`FITS=0`) and fast-path (`FITS=1`) clamp pipelines cached
+/// so flipping `@clamp_fits` switches live on the very next dispatch.
+/// CREDITS: TrustNo1/Darner commit bc1fc80 / larpcity/larp commit 81f6c0e (GPL-3).
+fn clamp_fits_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::ClampFits, "VICTORY_CLAMP_FITS")
+}
+
 fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| match make() {
+    static CLAMP: [std::sync::OnceLock<Option<Clamp>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    let fits = usize::from(clamp_fits_on());
+    CLAMP[fits]
+        .get_or_init(|| match make_with_fits(fits != 0) {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
+                tracing::warn!(error = %e, fits = fits != 0, "no argument clamp: indirect execution dropped");
                 None
             }
         })
         .as_ref()
 }
 
-fn make() -> windows::core::Result<Clamp> {
+fn make_with_fits(fits: bool) -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+    make_shader_for_fits(device, SOURCE, "clamp", fits)
 }
 
 fn meta() -> Option<&'static Clamp> {
@@ -343,16 +429,26 @@ fn widest(amd: bool) -> u32 {
     if amd && on { 1 << 20 } else { 65_535 }
 }
 
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
+/// PCI vendor ID of `device`'s DXGI adapter (0 on query failure).
+pub(crate) fn vendor_id(device: &ID3D12Device) -> u32 {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .map_or(0, |d| d.VendorId)
     }
+}
+
+/// Whether `device` is an AMD card's.
+pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor_id(device) == 0x1002
+}
+
+/// Whether `device` is an NVIDIA card's.
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
+    vendor_id(device) == 0x10DE
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -371,8 +467,13 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     make_shader_for(device, source, "clamp")
 }
 
-/// Compiles `source` under `name`, with `WIDEST` and `REST` defined.
+/// Compiles `source` under `name`, with `WIDEST`, `REST`, and `FITS=0` defined.
 fn make_shader_for(device: &ID3D12Device, source: &str, name: &str) -> windows::core::Result<Clamp> {
+    make_shader_for_fits(device, source, name, false)
+}
+
+/// Compiles `source` under `name`, with `WIDEST`, `REST`, and `FITS` defined.
+fn make_shader_for_fits(device: &ID3D12Device, source: &str, name: &str, fits: bool) -> windows::core::Result<Clamp> {
     // `EMU_DRAW(vertices, groups)`: an emulated mesh record's draw arguments,
     // one instance a group, or with `VICTORY_EMU_INDEXED=1` one instance of
     // them all (an indexed pipeline's index count; the others' pass-through
@@ -382,7 +483,12 @@ fn make_shader_for(device: &ID3D12Device, source: &str, name: &str) -> windows::
     } else {
         "#define EMU_DRAW(v, g) uint4((v), (g), 0u, 0u)"
     };
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{emu_draw}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define FITS {}\n{emu_draw}\n{source}",
+        widest(amd(device)),
+        rest(),
+        u32::from(fits)
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let entry = std::ffi::CString::new(name).unwrap_or_default();
@@ -803,16 +909,21 @@ fn record_clamp_emu_with(
     true
 }
 
-/// The batched clamp's pipeline ([`batch`]).
+/// The batched clamp's pipeline ([`batch`]), switching live between plain and
+/// whole-group-fits (`@clamp_fits=0|1`).
 fn batch_clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
+    static CLAMP: [std::sync::OnceLock<Option<Clamp>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    let fits = usize::from(clamp_fits_on());
+    CLAMP[fits]
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let made = host()
+                .ok_or_else(windows::core::Error::empty)
+                .and_then(|h| make_shader_for_fits(&h.device, batch::SOURCE, "clamp", fits != 0));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "no batched argument clamp: records are clamped one at a time");
+                    tracing::warn!(error = %e, fits = fits != 0, "no batched argument clamp: records are clamped one at a time");
                     None
                 }
             }

@@ -83,6 +83,7 @@ static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
@@ -166,6 +167,79 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
+        all_fit = 0u;
+#if FITS
+        uint total = 0u;
+        uint biggest_fast = 0u;
+        for (uint j0 = 0; j0 < n; j0++) {
+            uint c = costs[j0];
+            biggest_fast = max(biggest_fast, c);
+            total = (total > BUDGET || BUDGET - total < c) ? (BUDGET + 1u) : (total + c);
+        }
+        uint before;
+        budget.InterlockedOr(0, 0, before);
+        bool charged_whole = false;
+        if (total <= BUDGET) {
+            [allow_uav_condition]
+            while (before <= BUDGET - total) {
+                if (total == 0u) {
+                    charged_whole = true;
+                    break;
+                }
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, before + total, prev);
+                if (prev == before) {
+                    charged_whole = true;
+                    break;
+                }
+                before = prev;
+            }
+        }
+        if (charged_whole) {
+            all_fit = 1u;
+            if (biggest_fast >= (1u << 22)) {
+                uint told;
+                budget.InterlockedMax(16, biggest_fast, told);
+            }
+        } else {
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            uint at = before;
+            uint refused = 0;
+            uint biggest = 0;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                    biggest = max(biggest, c);
+                }
+                fits[k] = fit;
+            }
+            uint told;
+            if (refused > 0) {
+                budget.InterlockedAdd(12, refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
+        }
+#else
         uint before;
         budget.InterlockedOr(0, 0, before);
         [allow_uav_condition]
@@ -206,6 +280,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (biggest >= (1u << 22)) {
             budget.InterlockedMax(16, biggest, told);
         }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && n > 0 && all_asked > 0) {
@@ -216,7 +291,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
-    if (fits[gi] == 0) {
+    if (all_fit == 0u && fits[gi] == 0) {
         record[0] = 0;
         record[1] = 0;
         if (kind > 1) {
