@@ -346,7 +346,10 @@ bool bad4(float4 v) { return any((asuint(v) & 0x7f800000u) == 0x7f800000u); }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    uint dw, dh;
+    depth.GetDimensions(dw, dh);
+    int2 dp = clamp(int2((float2(p) + 0.5) * float2(dw, dh) / size), int2(0, 0), int2(dw, dh) - 1);
+    float d = depth.Load(int3(dp, 0));
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
@@ -652,7 +655,10 @@ bool bad3(float3 v) { return any((asuint(v) & 0x7f800000u) == 0x7f800000u); }
 bool bad4(float4 v) { return any((asuint(v) & 0x7f800000u) == 0x7f800000u); }
 
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    uint dw, dh;
+    depth.GetDimensions(dw, dh);
+    int2 dp = clamp(int2((float2(p) + 0.5) * float2(dw, dh) / size), int2(0, 0), int2(dw, dh) - 1);
+    float d = depth.Load(int3(dp, 0));
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
@@ -739,11 +745,14 @@ void cache_interior(uint3 at : SV_DispatchThreadID) {
     float z = seen(int2(base), size).z;
     float hits = 0.0;
     if (has_stencil && z < 900.0) {
-        int2 c0 = clamp(int2(base), int2(0, 0), int2(size) - 1);
-        int2 st_off = max(int2(1, 1), int2(size / float2(PX, PY) * 0.35));
+        uint sw, sh;
+        stencil_tex.GetDimensions(sw, sh);
+        float2 ssize = float2(sw, sh);
+        int2 c0 = clamp(int2((float2(at.xy) + 0.5) * ssize / float2(PX, PY)), int2(0, 0), int2(ssize) - 1);
+        int2 st_off = max(int2(1, 1), int2(ssize / float2(PX, PY) * 0.35));
         int2 offs[4] = { int2(0, 0), int2(st_off.x, 0), int2(0, st_off.y), int2(-st_off.x, -st_off.y) };
         for (int i = 0; i < 4; i++) {
-            int2 q = clamp(c0 + offs[i], int2(0, 0), int2(size) - 1);
+            int2 q = clamp(c0 + offs[i], int2(0, 0), int2(ssize) - 1);
             if ((stencil_tex.Load(int3(q, 0)).g & 8u) != 0u) hits += 0.25;
         }
     }
@@ -771,9 +780,15 @@ void clamp_spec(uint3 at : SV_DispatchThreadID) {
     bool direct_stencil = (flags & 1u) != 0u;
     bool is_smooth_refl = (flags & 2u) != 0u;
     float2 uv = (float2(p) + 0.5) / size;
-    float int_w = direct_stencil
-        ? lerp(((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u) ? 1.0 : 0.0, cached_interior(uv, c.z), 0.35)
-        : cached_interior(uv, c.z);
+    float int_w;
+    if (direct_stencil) {
+        uint sw, sh;
+        stencil_tex.GetDimensions(sw, sh);
+        int2 sp_at = clamp(int2(uv * float2(sw, sh)), int2(0, 0), int2(sw, sh) - 1);
+        int_w = lerp(((stencil_tex.Load(int3(sp_at, 0)).g & 8u) != 0u) ? 1.0 : 0.0, cached_interior(uv, c.z), 0.35);
+    } else {
+        int_w = cached_interior(uv, c.z);
+    }
 
     if (int_w <= 0.20) {
         if (bad) target[p] = pack(sp);

@@ -5497,7 +5497,12 @@ impl State {
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve { .. } | Role::Reflect(_)) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        let depth_ok = if matches!(role, Role::Reflect(_)) {
+            seen.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && seen.Width >= of.Width && seen.Height >= of.Height
+        } else {
+            (seen.Width, seen.Height) == (of.Width, of.Height)
+        };
+        if of.Format.0 != format || !depth_ok || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
@@ -5507,7 +5512,8 @@ impl State {
                     .filter(|(d, _)| {
                         d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                             && matches!(d.Format.0, 19 | 20 | 21 | 44 | 45 | 47)
-                            && (d.Width, d.Height) == (of.Width, of.Height)
+                            && d.Width >= of.Width
+                            && d.Height >= of.Height
                     })
                     .map(|(_, h)| h)
             })
