@@ -390,6 +390,10 @@ fn bundled_nvidia_layout_compatible(hash: &str, stage: &str, nvidia: bool, limit
                 | "be6ce5d849d51127"
                 | "c7feccae4e01e454"
                 | "e71c92f2a86c8760"
+                | "39f0e9aeb156a61c"
+                | "5cf00dc39042edaf"
+                | "a3d1a26ad0c8c2cd"
+                | "f22a76fcb967ee59"
         );
     !nvidia || !bundled || (limit == (1 << 21) - 1 && raw == 1 << 21)
 }

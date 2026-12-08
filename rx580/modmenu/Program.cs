@@ -238,6 +238,7 @@ class Menu : Form
     const string ScreenProbeRaysOn = "sptrace_sprays_on_032";
     const string RiskyOff = "risky_off_032";
     const string PipeWait50 = "pipewait_50_smooth1";
+    const string BvhSkinRemoved = "bvhskin_removed_033";
     const int DefaultGameStepMs = 125;
     readonly HashSet<string> done = new();
     bool migrated;
@@ -293,7 +294,9 @@ class Menu : Form
         using (var rp = Round(new RectangleF(0, 0, Width, Height), 16)) Region = new Region(rp);
 
         const string g = "PASSES", x9 = "RISKY", m = "DISTANCE", i = "LIGHT", o = "TOOLS";
-        G(g, "bvhskin", "RT character skinning", "Ray-traced light on characters. Off: no visible change, a bit faster", true);
+        // v0.3.3 (12-08): removed "bvhskin" — all 41 shaders in skip_bvhskin.txt were raster
+        // compute skinning / VB+IB unpacking (CSComputeSkinningPedBlendShapes*, CSComputeSkinningPed*,
+        // CSUnpackVB/IB), not RT/BVH; skipping it made characters headless.
         G(g, "fog", "Clouds and fog (all)", "All clouds and fog. Off: clear sky, big fps gain");
         // 12-04: 80 draws a frame for the shadows of power lines alone (1.65 ms timed); off by default.
         G(g, "cableshadow", "Cable shadows", "Shadows of power lines. Off: a bit faster, cables stay", true);
@@ -379,6 +382,33 @@ class Menu : Form
         L(i, "fpscap", "Frame limit", "Fps never goes above this, for a steadier picture. 0 = no limit", 0f, 20f, 25f, 30f, 60f, 90f, 144f);
         Def("0");
         L(o, "fps_wave", "FPS boost", "1 = on, 0 = off (back to v0.2.7 if the picture breaks)", 1f, 0f);
+        Def("1");
+        // v0.3.3 (12-08, user): every engine fps/stability switch that is live gets a row here, so a
+        // picture problem is found by turning rows off while playing (no rebuild, no restart).
+        const string bo = "BOOST";
+        L(bo, "shader_replace", "Hand-written shaders", "Faster rewritten cloud, fog and light shaders. 1 = on, 0 = the game's own", 0f, 1f);
+        Def("1");
+        L(bo, "tables_fast", "Fast descriptor tables", "Less CPU time preparing each draw. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "frame_view_cache", "Frame view cache", "Reuses texture views inside a frame. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "placed_buf_fast", "Fast buffer views", "Less CPU time for buffer views. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "view_cache_fine", "Fine view cache", "A changed texture only drops its own cached views. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "ambient_fast", "Fast ambient light", "Faster ambient light pass on the card. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "half_shadow", "Half-rate shadow maps", "Some shadow maps update every other frame. 1 = faster, shadows may lag a little", 0f, 1f);
+        Def("1");
+        L(bo, "clamp_fits", "Indirect fast path", "Cheaper check before indirect draws. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "residency_priority", "Video memory priority", "Tells Windows what to keep on the card first. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "tex_pace", "Texture upload pacing", "Spreads texture uploads over frames (less stutter when aiming). 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "lut_sampler_fix", "Color banding fix", "Smoother color grading. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "trim_backoff", "Memory trim backoff", "Stops useless memory trims when the PC is full. 1 = on", 0f, 1f);
         Def("1");
         const string fl = "POP";
         G(fl, "hzbcpu", "CPU occluder image", "Objects vanishing? Stand still, turn this off: back = found it");
@@ -490,7 +520,7 @@ class Menu : Form
         try
         {
             if (File.Exists(Auto)) LoadFile(Auto);
-            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); done.Add(FgFollowLauncher); done.Add(ScreenProbeRaysOn); done.Add(RiskyOff); done.Add(PipeWait50); } // new state: the defaults hold these already
+            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); done.Add(FgFollowLauncher); done.Add(ScreenProbeRaysOn); done.Add(RiskyOff); done.Add(PipeWait50); done.Add(BvhSkinRemoved); } // new state: the defaults hold these already
             if (migrated) Apply(); // rewrite skip.txt + modmenu.json once with the one-time change
         }
         catch (Exception e) { Say(e.Message); }
@@ -994,7 +1024,7 @@ class Menu : Form
             }
             foreach (var x in all.Where(x => x.Live != null && x.At >= 0)) t.Append('@').Append(x.Live).Append('=').Append(x.Steps[x.At].ToString(Inv)).Append('\n');
             if (prepFinishToken > 0) t.Append("@pipeprep_finish=").Append(prepFinishToken.ToString(Inv)).Append('\n');
-            if (run != null) { Directory.CreateDirectory(Path.GetDirectoryName(SkipFile)); File.WriteAllText(SkipFile, t.ToString()); }
+            if (run != null || File.Exists(SkipFile)) { Directory.CreateDirectory(Path.GetDirectoryName(SkipFile)); File.WriteAllText(SkipFile, t.ToString()); }
             foreach (var x in all.Where(x => x.Rva != 0 && x.At >= 0 && modBase != 0))
             {
                 if (!WriteF(x.Rva, x.Steps[x.At])) Say(F("write failed: {0}", ItemName(x)));
@@ -1120,6 +1150,20 @@ class Menu : Form
         if (done.Add(PipeWait50) && all.FirstOrDefault(x => x.Live == "nonlasting_wait") is { } pw)
         {
             pw.At = 0; // 50 ms
+            migrated = true;
+        }
+        // v0.3.3 (12-08): bvhskin skipped raster ped blendshape skinning and VB/IB unpack
+        // (CSComputeSkinningPedBlendShapes*, CSUnpackVB/IB), making characters headless.
+        // Group removed; drop from saved state and rewrite skip.txt once. Also turn cullprev
+        // and hzb back on once if saved off (both off breaks pre-skinned meshlet culling).
+        if (done.Add(BvhSkinRemoved))
+        {
+            s.Skip.Remove("bvhskin");
+            s.Rate.Remove("bvhskin");
+            if (all.FirstOrDefault(x => x.IsGroup && x.Key == "cullprev") is { Off: true } cp)
+                cp.Off = false;
+            if (all.FirstOrDefault(x => x.IsGroup && x.Key == "hzb") is { Off: true } hzb2)
+                hzb2.Off = false;
             migrated = true;
         }
     }
