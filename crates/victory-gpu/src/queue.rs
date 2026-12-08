@@ -1009,10 +1009,20 @@ extern "system" fn present(
         };
         let texture = base_res.and_then(take_copy);
         let overlay = (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| base_res != Some(over_res))
-            .and_then(take_copy);
+            .then(|| {
+                let ov = overlay_resource(plane_parameters)
+                    .filter(|&over_res| base_res != Some(over_res))
+                    .and_then(take_copy);
+                if ov.is_none() {
+                    static MISS: AtomicU64 = AtomicU64::new(0);
+                    let n = MISS.fetch_add(1, Ordering::Relaxed);
+                    if n < 4 || n % 600 == 0 {
+                        tracing::warn!(frame, planes, "PresentX had >1 plane but overlay resource was missing or unknown");
+                    }
+                }
+                ov
+            })
+            .flatten();
         let resource = texture.as_ref().map_or(0, |t| t.0);
         behind::present(
             this,
@@ -1040,16 +1050,26 @@ extern "system" fn present(
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
         let overlay = (planes > 1 && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| over_res != resource)
-            .and_then(|over_res| {
-                crate::resource::host_resource(over_res).map(|over_tex| {
-                    let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
-                        .map_or(COPY_SOURCE, |(_, before)| before);
-                    (over_res, over_tex, over_state)
-                })
-            });
+            .then(|| {
+                let ov = overlay_resource(plane_parameters)
+                    .filter(|&over_res| over_res != resource)
+                    .and_then(|over_res| {
+                        crate::resource::host_resource(over_res).map(|over_tex| {
+                            let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
+                                .map_or(COPY_SOURCE, |(_, before)| before);
+                            (over_res, over_tex, over_state)
+                        })
+                    });
+                if ov.is_none() {
+                    static MISS_SYNC: AtomicU64 = AtomicU64::new(0);
+                    let n = MISS_SYNC.fetch_add(1, Ordering::Relaxed);
+                    if n < 4 || n % 600 == 0 {
+                        tracing::warn!(frame, planes, "PresentX had >1 plane but overlay resource was missing or unknown");
+                    }
+                }
+                ov
+            })
+            .flatten();
         show_planes(
             texture,
             state,

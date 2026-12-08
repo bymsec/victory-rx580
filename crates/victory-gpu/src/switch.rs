@@ -187,10 +187,15 @@ pub(crate) enum LiveFlag {
     // is unset, NaN/Inf sanitization, and floor-guarded `top` clamp in `raise()`
     // (`VICTORY_AMBIENT_SAFE`, default ON).
     AmbientSafe = 77,
+    // 12-08: prevent grey screen / missing pause menu when two-plane UI composer
+    // rejects a plane or fails to build/record: warn loudly and fall back to
+    // drawing the UI overlay directly onto the scene (`VICTORY_UI_PLANE_FALLBACK`,
+    // default ON).
+    UiPlaneFallback = 78,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 78;
+const LIVE_COUNT: usize = 79;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -272,6 +277,7 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("trim_backoff", LiveFlag::TrimBackoff),
     ("floor_gloss_fix", LiveFlag::FloorGlossFix),
     ("ambient_safe", LiveFlag::AmbientSafe),
+    ("ui_plane_fallback", LiveFlag::UiPlaneFallback),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.
