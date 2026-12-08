@@ -128,10 +128,18 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// (`VICTORY_STAGING_LIMITS=1`; default OFF until A/B'd):
 /// caps staging spare blocks at 2 on `<= 32 GB` RAM hosts, halts new staging
 /// blocks under host memory pressure outside the bake, and lets idle textures
-/// go without a VRAM keep-limit under host pressure.
+/// go without a VRAM keep-limit only under critical memory/shared pressure.
 pub(crate) fn staging_limits_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_LIMITS").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn drop_vram_keep_on_pressure(limits: bool, critical: bool) -> bool {
+    limits && critical
+}
+
+pub(crate) fn should_drop_vram_keep() -> bool {
+    drop_vram_keep_on_pressure(staging_limits_on(), critical_commit())
 }
 
 /// Telemetry for `VICTORY_STAGING_LIMITS=1`: `[growth_blocked, blocks_trimmed, bytes_trimmed]`.
@@ -384,5 +392,13 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn staging_limits_only_drop_vram_keep_under_critical_pressure() {
+        assert!(!drop_vram_keep_on_pressure(false, false));
+        assert!(!drop_vram_keep_on_pressure(false, true));
+        assert!(!drop_vram_keep_on_pressure(true, false));
+        assert!(drop_vram_keep_on_pressure(true, true));
     }
 }

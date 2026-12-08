@@ -2667,9 +2667,10 @@ pub(crate) fn let_go_idle() {
     let margin = vram_margin_bytes();
     let mut over_line = false;
     let (idle_ms, most) = match memory {
-        // Under host memory pressure with `VICTORY_STAGING_LIMITS=1` (`cool_fox` #150),
-        // idle textures go as without a keep-limit so their staging memory returns.
-        Some([budget, used, ..]) if keep && !(crate::residency::staging_limits_on() && crate::residency::pressured()) => {
+        // Under critical memory/shared pressure with `VICTORY_STAGING_LIMITS=1` (`cool_fox` #150),
+        // idle textures go without a keep-limit so their staging memory returns; moderate host
+        // pressure keeps `vram_keep` intact to prevent 3s texture eviction/re-upload thrashing.
+        Some([budget, used, ..]) if keep && !crate::residency::should_drop_vram_keep() => {
             if margin > 0 && budget > 0 {
                 let line = vram_line_bytes(budget, margin);
                 let accounted = used

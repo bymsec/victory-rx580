@@ -28,10 +28,12 @@ if (-not $DryRun -and (Get-Process victory -ErrorAction SilentlyContinue)) { thr
 Get-ChildItem Env:VICTORY_* | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 $settings = @{
     OUTPUT = $Output; UPSCALER = '6'; PANEL = '1'; AMBIENT = '1'; AMBIENT_FLOOR = '0.15'; SKIP_CLEAR = '1'; SKIP_MOVIES = '1'; PROCESS_PRIORITY = 'normal'
-    # 8 GB card
+    # 8 GB card (anti-spill / pool compaction profile)
     RESIDENCY = '1'; RESIDENCY_LIMITED = '1'; LEVELS_ON_DEMAND = '0'; TEXTURE_POOL = '1'; POOL_BLOCK_MB = '16'
     POOL_SPARE_BLOCKS = '4'; POOL_STAGING_BLOCKS = '2'; RIPE_BLOCKS = '2'; TEXTURE_KEEP = '2'; TEXTURE_OVERFLOW_L0 = '1'
-    L0_MAX_MB = '4096'; CARD_ROOM_FOR_TARGETS_MB = '384'; CARD_ROOM_FOR_BUFFERS = '0'; CARD_BUFFERS_MIN_MB = '1'
+    L0_MAX_MB = '1024'; TEXTURE_ROOM_PERCENT = '92'; VRAM_MARGIN_MB = '300'; TEXTURE_IDLE_FLOOR_MS = '20000'
+    TEXTURE_COMPACT = '1'; POOL_FULLEST = '1'; POOL_SMALL = '1'; EXACT_CAP_MB = '128'; DSTORAGE_STAGING_MB = '128'
+    CARD_ROOM_FOR_TARGETS_MB = '384'; CARD_ROOM_FOR_BUFFERS = '0'; CARD_BUFFERS_MIN_MB = '1'
     BAKE_TEXTURES_MS = '8000'; TEXTURE_NO_WAIT = '1'
     # submission
     RELAY = '1'; CARD_STEPS = '2'; FILL_TITLE = '1'; WIDE_BACK = '1'; CARD_REHASH_RUNS = '1'; JOIN_COPIES = '1'
