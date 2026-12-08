@@ -1516,10 +1516,18 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
+            let int64_supported = o1.Int64ShaderOps.as_bool();
+            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, int64_supported, "host wave lanes");
             HOST_MAX_WAVE.store(o1.WaveLaneCountMax, Ordering::Relaxed);
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
+            victory_shader::emit::set_host_int64(int64_supported);
+            if !victory_shader::emit::host_int64() {
+                tracing::info!(
+                    int64_supported,
+                    "emulating 64-bit integer shader ops in 32-bit arithmetic (VICTORY_EMULATE_INT64)"
+                );
+            }
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);

@@ -406,6 +406,14 @@ fn build() -> [u8; 32] {
         hash.update(b"NV_DIRECT_TITLE_GUARD_V2");
         hash.update(&first.to_le_bytes());
         hash.update(&null.to_le_bytes());
+        if victory_shader::emit::nvidia_guard_all_direct() {
+            hash.update(b"NV_GUARD_ALL_DIRECT_V1");
+        }
+    }
+    // Distinct key only for hosts without Int64ShaderOps (e.g. Pascal) or
+    // explicit `VICTORY_EMULATE_INT64=1`; never perturbs AMD or Turing+ caches.
+    if !victory_shader::emit::host_int64() {
+        hash.update(b"NO_INT64_V1");
     }
     // Invalidate pre-fix wave32 compute & emulated-mesh translations on
     // WaveLaneCountMax=32 hosts (NVIDIA) without touching AMD (`host_cfg[0] == 64`)

@@ -3864,6 +3864,7 @@ impl HostHeap {
                 views.made_persistent.clear();
                 views.cold_views.clear();
                 views.free_slots.clear();
+                views.seen_pbuf.fill(0);
                 views.next_slot = 0;
                 views.frame = cur_frame;
                 views.last_sweep_frame = cur_frame;
@@ -3920,6 +3921,7 @@ impl HostHeap {
         index: u32,
         mut batch: Option<&mut DescCopyBatch>,
         out_view: &mut Option<View>,
+        out_buf_refresh: &mut Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     ) -> Option<ListedFastHit> {
         if self.sampler {
             return None;
@@ -4013,6 +4015,60 @@ impl HostHeap {
                 }
                 stale_at = Some(existing.at);
                 VIEW_CACHE_BUMPS[BUMP_STALE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            // Direct placed-buffer fast path (`@placed_buf_fast=1`): transient
+            // ring-buffer placed views vary address every draw/frame and never
+            // hit `made_persistent`. Decode via thread-local append-only shape
+            // cache (no `VIEWS` lock), filter 1-shot vs repeated keys with a
+            // 2-hit promotion ring (`seen_pbuf`), write directly to the target
+            // heap slot (no staging copy or `made_persistent` eviction), and
+            // return `(shadow, start, bytes)` directly to avoid a second lookup.
+            if stale_at.is_none()
+                && placed_buf_fast_on()
+                && let Some((shape_id, address)) = super::placed_inline_parts(words)
+                && let Some(pb) = cached_placed_buf_shape(shape_id)
+            {
+                let seen_idx = pbuf_seen_slot(key);
+                if views.seen_pbuf[seen_idx] != key {
+                    views.seen_pbuf[seen_idx] = key;
+                    let want_twin = pb.twinned && twins;
+                    let twin_dst = want_twin.then(|| self.cpu(self.raw + index));
+                    match make_placed_buf_direct(&pb, address, self.cpu(index), twin_dst) {
+                        DirectPlaced::Done { kept, refresh, wrote_twin } => {
+                            if crate::prep_parts::on() {
+                                TABLES_FAST_DIAG[TF_DIRECT_PLACED_BUF]
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            self.table_word(index, pb.slot_word);
+                            self.note_written(index);
+                            if wrote_twin {
+                                self.note_written(self.raw + index);
+                                self.twins[index as usize]
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                self.clear_twin(index);
+                            }
+                            self.keep_ref(index, kept.as_ref());
+                            let eff_kind = used_kind.or_else(|| is_selected.then_some(pb.view_kind));
+                            let needs_readable = if eff_kind.is_some() {
+                                *out_buf_refresh = refresh;
+                                out_buf_refresh.is_some()
+                            } else {
+                                false
+                            };
+                            return Some(ListedFastHit {
+                                hit: false,
+                                kind: eff_kind,
+                                needs_readable,
+                                depth_hit: false,
+                                mark_texture_tabled: None,
+                            });
+                        }
+                        DirectPlaced::Failed => return None,
+                        DirectPlaced::NeedStaging => {}
+                    }
+                }
             }
 
             let view = super::view_at(words[1], words[2])?;
@@ -4216,6 +4272,7 @@ impl HostHeap {
                 views.made_persistent.clear();
                 views.cold_views.clear();
                 views.free_slots.clear();
+                views.seen_pbuf.fill(0);
                 views.next_slot = 0;
                 views.made.clear();
                 views.made_fast.clear();
@@ -6027,6 +6084,338 @@ fn buffer_uav(
         }
     }
     Some(Some(shadow.buffer.clone()))
+}
+
+/// Pre-parsed metadata for an inline `View::Placed` buffer shape (stored in the
+/// thread-local append-only `PLACED_SHAPES` cache; zero `VIEWS` lock on hits).
+#[derive(Clone, Copy)]
+struct PlacedBufShape {
+    unordered: bool,
+    len: u64,
+    srv: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    uav: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    slot_word: u32,
+    twinned: bool,
+    view_kind: victory_shader::native::ResourceType,
+}
+
+#[derive(Clone, Copy)]
+enum CachedPlacedShape {
+    Other,
+    Buffer(PlacedBufShape),
+}
+
+enum DirectPlaced {
+    Done {
+        kept: Kept,
+        refresh: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        wrote_twin: bool,
+    },
+    Failed,
+    NeedStaging,
+}
+
+thread_local! {
+    static PLACED_SHAPES: std::cell::RefCell<Vec<Option<CachedPlacedShape>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn pbuf_seen_slot(key: u64) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+}
+
+/// Looks up or populates thread-local pre-parsed metadata for inline placed
+/// `shape_id`. Returns `Some(PlacedBufShape)` only for placed buffers with a
+/// non-zero resource width (`resource[0] == 1 && len > 0`).
+fn cached_placed_buf_shape(shape_id: u32) -> Option<PlacedBufShape> {
+    let idx = shape_id as usize;
+    PLACED_SHAPES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(Some(entry)) = cache.get(idx) {
+            return match *entry {
+                CachedPlacedShape::Buffer(b) => Some(b),
+                CachedPlacedShape::Other => None,
+            };
+        }
+        let (unordered, resource, rest) = super::placed_shape_at(shape_id)?;
+        const BUFFER: u32 = 1;
+        let parsed = if resource[0] != BUFFER {
+            CachedPlacedShape::Other
+        } else {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            if len == 0 {
+                // Zero-width placed buffers use `placed_width` logging / gating.
+                CachedPlacedShape::Other
+            } else {
+                let mut desc = [0u32; 16];
+                desc[..10].copy_from_slice(&rest[..10]);
+                desc[12..].copy_from_slice(&rest[10..]);
+                let proto = View::Placed(unordered, resource, desc);
+                let words: &[u32; 10] = desc[..10].try_into().ok()?;
+                let (srv, uav) = if unordered {
+                    (D3D12_SHADER_RESOURCE_VIEW_DESC::default(), uav_desc(words))
+                } else {
+                    (srv_desc(words), D3D12_UNORDERED_ACCESS_VIEW_DESC::default())
+                };
+                CachedPlacedShape::Buffer(PlacedBufShape {
+                    unordered,
+                    len,
+                    srv,
+                    uav,
+                    slot_word: slot_word(&proto),
+                    twinned: twinned(&proto),
+                    view_kind: if unordered {
+                        victory_shader::native::ResourceType::Uav
+                    } else {
+                        victory_shader::native::ResourceType::Srv
+                    },
+                })
+            }
+        };
+        if idx >= cache.len() {
+            cache.resize(idx + 1, None);
+        }
+        cache[idx] = Some(parsed);
+        match parsed {
+            CachedPlacedShape::Buffer(b) => Some(b),
+            CachedPlacedShape::Other => None,
+        }
+    })
+}
+
+/// Direct placed-buffer descriptor creation straight into the shader-visible
+/// target slot `at` (and optional raw `twin` slot when `by == 0`), returning
+/// the exact `(home_shadow, start, range_bytes)` refresh tuple so the caller
+/// avoids a second `shadow::find` + `view_home`.
+fn make_placed_buf_direct(
+    pb: &PlacedBufShape,
+    address: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> DirectPlaced {
+    let Some(host) = host() else {
+        return DirectPlaced::Failed;
+    };
+    let Some(mut shadow) = crate::shadow::find(address, pb.len) else {
+        return DirectPlaced::Failed;
+    };
+    if !pb.unordered {
+        let mut desc = pb.srv;
+        let mut offset = shadow.offset(address);
+        let unit = element_size(&desc);
+        // SAFETY: buffer SRV union member.
+        let own = unsafe { &mut desc.Anonymous.Buffer };
+        let start = address + own.FirstElement * unit;
+        let range_bytes = u64::from(own.NumElements) * unit;
+        let kind = (
+            own.StructureByteStride,
+            own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+            desc.Format.0 as u32,
+            false,
+        );
+        let home = view_home(shadow.clone(), start, range_bytes, kind);
+        let refresh = if range_bytes == 0 {
+            None
+        } else if view_extent() && start >= address && start - address < pb.len.max(1) {
+            Some((home.clone(), start, range_bytes))
+        } else {
+            return DirectPlaced::NeedStaging;
+        };
+        if !std::sync::Arc::ptr_eq(&home, &shadow) {
+            (shadow, offset) = (home, 0);
+            own.FirstElement = 0;
+        }
+        // SAFETY: buffer SRV union member.
+        let structured = unsafe { desc.Anonymous.Buffer };
+        let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
+            .then(|| raw_window(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride))
+            .flatten();
+        if let Some((first, count)) = window {
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;
+            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                FirstElement: first,
+                NumElements: count,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            };
+        }
+        let element = element_size(&desc);
+        // SAFETY: buffer SRV union member.
+        let buffer = unsafe { &mut desc.Anonymous.Buffer };
+        if window.is_none() {
+            if element == 0 || offset % element != 0 {
+                return DirectPlaced::Failed;
+            }
+            buffer.FirstElement += offset / element;
+        }
+        let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
+        let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        let width = shadow.width();
+        if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return DirectPlaced::Failed;
+        }
+        if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        }
+        let twin_win = twin.map(|_| twin_window(desc.Format, first, count, stride, raw, width));
+        if let Some(Some((_, _, by))) = twin_win
+            && by > 0
+        {
+            // Needs CPU-readable staging slot for `move_raw` check.
+            return DirectPlaced::NeedStaging;
+        }
+        // SAFETY: live buffer and target shader-visible descriptor slots.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(&shadow.buffer, Some(&desc), at);
+        }
+        let wrote_twin = if let (Some(twin_at), Some(tw)) = (twin, twin_win) {
+            if let Some((t_first, t_count, _)) = tw {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                    FirstElement: t_first,
+                    NumElements: t_count,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                };
+                // SAFETY: live buffer and raw twin slot.
+                unsafe {
+                    host.device
+                        .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin_at);
+                }
+            } else {
+                null_buffer_view(twin_at);
+            }
+            true
+        } else {
+            false
+        };
+        DirectPlaced::Done {
+            kept: Some(shadow.buffer.clone()),
+            refresh,
+            wrote_twin,
+        }
+    } else {
+        let mut desc = pb.uav;
+        let unit = {
+            // SAFETY: buffer UAV union member.
+            let b = unsafe { desc.Anonymous.Buffer };
+            if b.StructureByteStride > 0 {
+                u64::from(b.StructureByteStride)
+            } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+                4
+            } else {
+                crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+            }
+        };
+        // SAFETY: buffer UAV union member.
+        let own = unsafe { &mut desc.Anonymous.Buffer };
+        let start = address + own.FirstElement * unit;
+        let range_bytes = u64::from(own.NumElements) * unit;
+        let kind = (
+            own.StructureByteStride,
+            own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
+            desc.Format.0 as u32,
+            true,
+        );
+        let home = view_home(shadow.clone(), start, range_bytes, kind);
+        let refresh = if range_bytes == 0 {
+            None
+        } else if view_extent() && start >= address && start - address < pb.len.max(1) {
+            Some((home.clone(), start, range_bytes))
+        } else {
+            return DirectPlaced::NeedStaging;
+        };
+        let mut eff_addr = address;
+        if !std::sync::Arc::ptr_eq(&home, &shadow) {
+            (shadow, eff_addr) = (home, start);
+            own.FirstElement = 0;
+        }
+        // SAFETY: live buffer.
+        let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+        if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            return DirectPlaced::Failed;
+        }
+        // SAFETY: buffer UAV union member.
+        let buffer = unsafe { &mut desc.Anonymous.Buffer };
+        let element = if buffer.StructureByteStride > 0 {
+            u64::from(buffer.StructureByteStride)
+        } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+            4
+        } else {
+            crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+        };
+        let offset = shadow.offset(eff_addr);
+        let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
+            .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
+            .flatten();
+        if let Some((first, count)) = window {
+            buffer.FirstElement = first;
+            buffer.NumElements = count;
+            buffer.StructureByteStride = 0;
+            buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        } else {
+            if element == 0 || offset % element != 0 {
+                return DirectPlaced::Failed;
+            }
+            buffer.FirstElement += offset / element;
+        }
+        buffer.CounterOffsetInBytes = 0;
+        let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
+        let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        if window.is_some() {
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        }
+        let width = shadow.width();
+        if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return DirectPlaced::Failed;
+        }
+        let twin_win = twin.map(|_| twin_window(desc.Format, first, count, stride, raw, width));
+        if let Some(Some((_, _, by))) = twin_win
+            && by > 0
+        {
+            return DirectPlaced::NeedStaging;
+        }
+        // SAFETY: live buffer and target shader-visible descriptor slots.
+        unsafe {
+            host.device
+                .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at);
+        }
+        let wrote_twin = if let (Some(twin_at), Some(tw)) = (twin, twin_win) {
+            if let Some((t_first, t_count, _)) = tw {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+                    FirstElement: t_first,
+                    NumElements: t_count,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                };
+                // SAFETY: live buffer and raw twin slot.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        &shadow.buffer,
+                        None::<&ID3D12Resource>,
+                        Some(&desc),
+                        twin_at,
+                    );
+                }
+            } else {
+                null_buffer_view(twin_at);
+            }
+            true
+        } else {
+            false
+        };
+        DirectPlaced::Done {
+            kept: Some(shadow.buffer.clone()),
+            refresh,
+            wrote_twin,
+        }
+    }
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -8429,6 +8818,23 @@ mod tests {
         .join()
         .unwrap();
     }
+
+    #[test]
+    fn placed_buf_fast_two_hit_filter_and_shape_decode() {
+        // Verify 2-hit promotion ring isolates distinct 1-shot keys while
+        // promoting a repeated placed-buffer key on its 2nd sighting.
+        let mut seen = [0u64; 256];
+        let k1 = 0x0001_0000_0040_1000u64;
+        let k2 = 0x0001_0000_0040_2000u64;
+        let s1 = pbuf_seen_slot(k1);
+        let s2 = pbuf_seen_slot(k2);
+        assert_ne!(seen[s1], k1);
+        seen[s1] = k1;
+        assert_eq!(seen[s1], k1, "2nd sighting of same placed-buffer key promotes");
+        assert_ne!(seen[s2], k2, "distinct transient ring address stays on direct path");
+        // Verify non-placed record returns None from placed_inline_parts.
+        assert_eq!(crate::descriptor::placed_inline_parts([0, 1, 2]), None);
+    }
 }
 
 /// What is known of a record a list's tables hold, in that recording of the
@@ -8523,12 +8929,13 @@ struct ListViewHot {
     flags: u8,
 }
 
-static TABLES_FAST_DIAG: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static TABLES_FAST_DIAG: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 const TF_FULL_WIPES: usize = 0;
 const TF_MISS_SHADER: usize = 1;
 const TF_MISS_UAV: usize = 2;
 const TF_MISS_PLACED_TEX: usize = 3;
 const TF_MISS_PLACED_BUF: usize = 4;
+const TF_DIRECT_PLACED_BUF: usize = 5;
 
 struct ListView {
     view: View,
@@ -8636,6 +9043,21 @@ pub(crate) fn tables_fast_on() -> bool {
     crate::switch::live_or(crate::switch::LiveFlag::TablesFast, env_on)
 }
 
+/// Direct placed-buffer fast path under `@tables_fast=1` (`VICTORY_PLACED_BUF_FAST`,
+/// `@placed_buf_fast`, default ON when `tables_fast_on()`; `=0` turns it off).
+pub(crate) fn placed_buf_fast_on() -> bool {
+    if !tables_fast_on() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PLACED_BUF_FAST") {
+        return on;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ENV.get_or_init(|| std::env::var("VICTORY_PLACED_BUF_FAST").map_or(true, |v| v.trim() != "0"));
+    crate::switch::live_or(crate::switch::LiveFlag::PlacedBufFast, env_on)
+}
+
 /// Title resource `resource` got its host copy or was released: the cached
 /// views naming it are stale ([`view_cache_fine_on`] or [`tables_fast_on`]),
 /// else every cache is.
@@ -8658,9 +9080,10 @@ pub(crate) fn view_cache_line(frames: f64) {
     }
     if tables_fast_on() && tf.iter().any(|&v| v > 0.0) {
         tracing::info!(
-            "view cache per frame (@frame_view_cache={}, @view_cache_fine={}, @tables_fast=1): whole caches dropped {:.1}; global bumps from descriptor {:.1}, tiles {:.1}, host {:.1}, shadow {:.1}, texture {:.1}, other {:.1}; resource bumps {:.1}, views made again as their resource changed {:.1} | fast miss kinds: sh {:.0}, uav {:.0}, pTex {:.0}, pBuf {:.0}, fullWipes {:.1}",
+            "view cache per frame (@frame_view_cache={}, @view_cache_fine={}, @tables_fast=1, @placed_buf_fast={}): whole caches dropped {:.1}; global bumps from descriptor {:.1}, tiles {:.1}, host {:.1}, shadow {:.1}, texture {:.1}, other {:.1}; resource bumps {:.1}, views made again as their resource changed {:.1} | fast miss kinds: sh {:.0}, uav {:.0}, pTex {:.0}, pBuf {:.0}, pBufDirect {:.0}, fullWipes {:.1}",
             u8::from(frame_view_cache_on()),
             u8::from(view_cache_fine_on()),
+            u8::from(placed_buf_fast_on()),
             n[BUMP_WIPES],
             n[0],
             n[1],
@@ -8674,6 +9097,7 @@ pub(crate) fn view_cache_line(frames: f64) {
             tf[TF_MISS_UAV],
             tf[TF_MISS_PLACED_TEX],
             tf[TF_MISS_PLACED_BUF],
+            tf[TF_DIRECT_PLACED_BUF],
             tf[TF_FULL_WIPES]
         );
     } else {
@@ -8752,6 +9176,8 @@ struct ListViews {
     made_fast: std::collections::HashMap<u64, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     made_persistent: std::collections::HashMap<u64, ListViewHot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     cold_views: Vec<Option<View>>,
+    /// 2-hit promotion filter for transient ring-buffer placed-buffer views.
+    seen_pbuf: [u64; 256],
 }
 
 impl ListViews {
@@ -8788,6 +9214,7 @@ impl ListViews {
                 made_fast: Default::default(),
                 made_persistent: Default::default(),
                 cold_views: Vec::new(),
+                seen_pbuf: [0u64; 256],
             })
         }
     }

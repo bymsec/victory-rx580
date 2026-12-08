@@ -2282,6 +2282,39 @@ static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 static EMULATE_MESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BARYCENTRICS_SUPPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
+static HOST_INT64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Records whether the host GPU supports `D3D12_OPTIONS1::Int64ShaderOps`.
+/// Pascal (GTX 10xx) reports `false` and refuses any DXIL shader setting
+/// `SHADER_FEATURE_INT64_OPS` with `E_INVALIDARG`; when `false`, 64-bit integer
+/// ops are lowered in pure 32-bit arithmetic.
+pub fn set_host_int64(on: bool) {
+    HOST_INT64.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether native DXIL `i64` ops may be emitted (`VICTORY_EMULATE_INT64=1`
+/// forces 32-bit emulation; `=0` forces native `i64`; unset follows
+/// [`set_host_int64`]).
+pub fn host_int64() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(emulate) = *OVERRIDE.get_or_init(|| match std::env::var("VICTORY_EMULATE_INT64").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    }) {
+        return !emulate;
+    }
+    HOST_INT64.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether capped-heap NVIDIA direct-title guards cover all non-sampler
+/// `RootType::ResourceHeap` accesses (not only float `Texture2D` SRVs) to
+/// prevent type-confused reads into `[first_dynamic, null_slot)`
+/// (`VICTORY_NVIDIA_GUARD_ALL_DIRECT=1`, default OFF; no-op on AMD/uncapped).
+pub fn nvidia_guard_all_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NVIDIA_GUARD_ALL_DIRECT").is_some_and(|v| v == "1"))
+}
 
 /// The host GPU's `WaveLaneCountMin`: 64 lets console wave32 compute and emulated-mesh
 /// programs emulate 32-lane waves inside 64-lane host waves instead of being refused.
@@ -6275,6 +6308,9 @@ impl<'a> Lower<'a> {
 
     /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
+        if !host_int64() {
+            return self.mul_hi_32(a, b, signed);
+        }
         let c = self.cur;
         let i64t = self.s.m.int(64);
         let ext = if signed { Cast::SExt } else { Cast::ZExt };
@@ -6285,6 +6321,106 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.bin(c, Bin::LShr, m, k32);
         self.s.flags |= flags::INT64;
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+    }
+
+    /// Pure 32-bit emulation of the high dword of a 32 × 32-bit product for
+    /// hosts without `Int64ShaderOps` (e.g. NVIDIA Pascal).
+    fn mul_hi_32(&mut self, a: V, b: V, signed: bool) -> V {
+        let c = self.cur;
+        let mask16 = self.s.m.i32(0xffff);
+        let k16 = self.s.m.i32(16);
+        let a_lo = self.s.m.bin(c, Bin::And, a, mask16);
+        let a_hi = self.s.m.bin(c, Bin::LShr, a, k16);
+        let b_lo = self.s.m.bin(c, Bin::And, b, mask16);
+        let b_hi = self.s.m.bin(c, Bin::LShr, b, k16);
+        let p0 = self.s.m.bin(c, Bin::Mul, a_lo, b_lo);
+        let p1 = self.s.m.bin(c, Bin::Mul, a_lo, b_hi);
+        let p2 = self.s.m.bin(c, Bin::Mul, a_hi, b_lo);
+        let p3 = self.s.m.bin(c, Bin::Mul, a_hi, b_hi);
+        let p0_hi = self.s.m.bin(c, Bin::LShr, p0, k16);
+        let p1_lo = self.s.m.bin(c, Bin::And, p1, mask16);
+        let p2_lo = self.s.m.bin(c, Bin::And, p2, mask16);
+        let mid = self.s.m.bin(c, Bin::Add, p0_hi, p1_lo);
+        let mid = self.s.m.bin(c, Bin::Add, mid, p2_lo);
+        let mid_hi = self.s.m.bin(c, Bin::LShr, mid, k16);
+        let p1_hi = self.s.m.bin(c, Bin::LShr, p1, k16);
+        let p2_hi = self.s.m.bin(c, Bin::LShr, p2, k16);
+        let hi = self.s.m.bin(c, Bin::Add, p3, p1_hi);
+        let hi = self.s.m.bin(c, Bin::Add, hi, p2_hi);
+        let hi_u = self.s.m.bin(c, Bin::Add, hi, mid_hi);
+        if !signed {
+            return hi_u;
+        }
+        let zero = self.s.m.i32(0);
+        let a_neg = self.s.m.cmp(c, pred::SLT, a, zero);
+        let b_neg = self.s.m.cmp(c, pred::SLT, b, zero);
+        let sub_a = self.s.m.select(c, a_neg, b, zero);
+        let sub_b = self.s.m.select(c, b_neg, a, zero);
+        let hi_s = self.s.m.bin(c, Bin::Sub, hi_u, sub_a);
+        self.s.m.bin(c, Bin::Sub, hi_s, sub_b)
+    }
+
+    /// Pure 32-bit emulation of 64-bit shift (`Shl` / `LShr` / `AShr`) by
+    /// `n & 63` for hosts without `Int64ShaderOps`.
+    pub(super) fn shift64_32(&mut self, lo: V, hi: V, n: V, op: Bin) -> (V, V) {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let k31 = self.s.m.i32(31);
+        let k32 = self.s.m.i32(32);
+        let k63 = self.s.m.i32(63);
+        let n = self.s.m.bin(c, Bin::And, n, k63);
+        let is_zero = self.s.m.cmp(c, pred::EQ, n, zero);
+        let lt32 = self.s.m.cmp(c, pred::IULT, n, k32);
+        let n32 = self.s.m.bin(c, Bin::And, n, k31);
+        let inv_raw = self.s.m.bin(c, Bin::Sub, k32, n32);
+        let inv = self.s.m.bin(c, Bin::And, inv_raw, k31);
+        let (rl_nz, rh_nz) = match op {
+            Bin::Shl => {
+                let lo_s = self.s.m.bin(c, Bin::Shl, lo, n32);
+                let hi_s = self.s.m.bin(c, Bin::Shl, hi, n32);
+                let carry = self.s.m.bin(c, Bin::LShr, lo, inv);
+                let hi_small = self.s.m.bin(c, Bin::Or, hi_s, carry);
+                let rl = self.s.m.select(c, lt32, lo_s, zero);
+                let rh = self.s.m.select(c, lt32, hi_small, lo_s);
+                (rl, rh)
+            }
+            Bin::LShr => {
+                let lo_s = self.s.m.bin(c, Bin::LShr, lo, n32);
+                let hi_s = self.s.m.bin(c, Bin::LShr, hi, n32);
+                let carry = self.s.m.bin(c, Bin::Shl, hi, inv);
+                let lo_small = self.s.m.bin(c, Bin::Or, lo_s, carry);
+                let rl = self.s.m.select(c, lt32, lo_small, hi_s);
+                let rh = self.s.m.select(c, lt32, hi_s, zero);
+                (rl, rh)
+            }
+            _ => {
+                let lo_s = self.s.m.bin(c, Bin::LShr, lo, n32);
+                let hi_s = self.s.m.bin(c, Bin::AShr, hi, n32);
+                let carry = self.s.m.bin(c, Bin::Shl, hi, inv);
+                let lo_small = self.s.m.bin(c, Bin::Or, lo_s, carry);
+                let sign = self.s.m.bin(c, Bin::AShr, hi, k31);
+                let rl = self.s.m.select(c, lt32, lo_small, hi_s);
+                let rh = self.s.m.select(c, lt32, hi_s, sign);
+                (rl, rh)
+            }
+        };
+        let rl = self.s.m.select(c, is_zero, lo, rl_nz);
+        let rh = self.s.m.select(c, is_zero, hi, rh_nz);
+        (rl, rh)
+    }
+
+    /// Pure 32-bit emulation of 64-bit unsigned addition returning `(lo, hi, carry_i1)`.
+    pub(super) fn add64_32(&mut self, a_lo: V, a_hi: V, b_lo: V, b_hi: V) -> (V, V, V) {
+        let c = self.cur;
+        let lo = self.s.m.bin(c, Bin::Add, a_lo, b_lo);
+        let c_lo = self.s.m.cmp(c, pred::IULT, lo, a_lo);
+        let c_lo32 = self.s.m.cast(c, Cast::ZExt, c_lo, self.s.t.i32);
+        let hi1 = self.s.m.bin(c, Bin::Add, a_hi, b_hi);
+        let c_hi1 = self.s.m.cmp(c, pred::IULT, hi1, a_hi);
+        let hi = self.s.m.bin(c, Bin::Add, hi1, c_lo32);
+        let c_hi2 = self.s.m.cmp(c, pred::IULT, hi, hi1);
+        let carry = self.s.m.bin(c, Bin::Or, c_hi1, c_hi2);
+        (lo, hi, carry)
     }
 
     /// `0 × anything = 0`, as in D3D9.
@@ -8754,25 +8890,30 @@ impl<'a> Lower<'a> {
                 "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let n = src32(self, 1)?;
-                    let i64t = self.s.m.int(64);
-                    self.s.flags |= flags::INT64;
-                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                    let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
-                    let k32 = self.s.m.int_const(i64t, 32);
-                    let b = self.s.m.bin(c, Bin::Shl, b, k32);
-                    let x = self.s.m.bin(c, Bin::Or, a, b);
-                    let k63 = self.s.m.i32(63);
-                    let n = self.s.m.bin(c, Bin::And, n, k63);
-                    let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
                     let op = match name {
                         "s_lshl_b64" => Bin::Shl,
                         "s_lshr_b64" => Bin::LShr,
                         _ => Bin::AShr,
                     };
-                    let r = self.s.m.bin(c, op, x, n);
-                    let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
-                    let rh = self.s.m.bin(c, Bin::LShr, r, k32);
-                    let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                    let (rl, rh) = if !host_int64() {
+                        self.shift64_32(a, b, n, op)
+                    } else {
+                        let i64t = self.s.m.int(64);
+                        self.s.flags |= flags::INT64;
+                        let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                        let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                        let k32 = self.s.m.int_const(i64t, 32);
+                        let b = self.s.m.bin(c, Bin::Shl, b, k32);
+                        let x = self.s.m.bin(c, Bin::Or, a, b);
+                        let k63 = self.s.m.i32(63);
+                        let n = self.s.m.bin(c, Bin::And, n, k63);
+                        let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
+                        let r = self.s.m.bin(c, op, x, n);
+                        let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
+                        let rh = self.s.m.bin(c, Bin::LShr, r, k32);
+                        let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                        (rl, rh)
+                    };
                     self.set(lo, Val::I32(rl));
                     self.set(hi, Val::I32(rh));
                     let s = nonzero(self, rl, rh);
@@ -10299,7 +10440,10 @@ impl<'a> Lower<'a> {
         // The permanent null descriptor is a float Texture2D SRV. Never
         // redirect buffer/UAV/other-dimensional accesses to that descriptor
         // (NVIDIA capped-heap direct title guard by Taliban).
-        let guard_title = !sampler && props == (2, 0x409);
+        // Guard title-picked float Texture2D SRVs on capped NVIDIA heaps
+        // (by Taliban), or all non-sampler direct ResourceHeap views when
+        // `VICTORY_NVIDIA_GUARD_ALL_DIRECT=1` is enabled.
+        let guard_title = !sampler && (props == (2, 0x409) || nvidia_guard_all_direct());
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
@@ -11072,18 +11216,26 @@ impl<'a> Lower<'a> {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let x = self.src64(inst, 2)?;
-                let i64t = self.s.m.int(64);
-                self.s.flags |= flags::INT64;
-                let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
-                let product = self.s.m.bin(c, Bin::Mul, a, b);
-                let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                let (lo, hi, carry) = if !host_int64() {
+                    let (x_lo, x_hi) = self.src64_halves(inst, 2)?;
+                    let p_lo = self.s.m.bin(c, Bin::Mul, a, b);
+                    let p_hi = self.mul_hi_32(a, b, false);
+                    self.add64_32(p_lo, p_hi, x_lo, x_hi)
+                } else {
+                    let x = self.src64(inst, 2)?;
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                    let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                    let product = self.s.m.bin(c, Bin::Mul, a, b);
+                    let r = self.s.m.bin(c, Bin::Add, product, x);
+                    let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                    let (lo, hi) = self.split64(r);
+                    (lo, hi, carry)
+                };
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
-                let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
@@ -11100,21 +11252,26 @@ impl<'a> Lower<'a> {
             }
             "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
                 let n = s(self, 0)?;
-                let x = self.src64(inst, 1)?;
-                let i64t = self.s.m.int(64);
-                let k63 = self.s.m.i32(63);
-                let n = self.s.m.bin(c, Bin::And, n, k63);
-                let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
                 let op = match name {
                     "v_lshlrev_b64" => Bin::Shl,
                     "v_lshrrev_b64" => Bin::LShr,
                     _ => Bin::AShr,
                 };
-                let r = self.s.m.bin(c, op, x, n);
+                let (lo, hi) = if !host_int64() {
+                    let (x_lo, x_hi) = self.src64_halves(inst, 1)?;
+                    self.shift64_32(x_lo, x_hi, n, op)
+                } else {
+                    let x = self.src64(inst, 1)?;
+                    let i64t = self.s.m.int(64);
+                    let k63 = self.s.m.i32(63);
+                    let n = self.s.m.bin(c, Bin::And, n, k63);
+                    let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
+                    let r = self.s.m.bin(c, op, x, n);
+                    self.split64(r)
+                };
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
-                let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 Ok(())
@@ -12021,6 +12178,39 @@ impl<'a> Lower<'a> {
                 let r = self.integer(inst, name)?;
                 int(self, r)
             }
+        }
+    }
+
+    /// A 64-bit source returned as two 32-bit halves `(lo, hi)` without
+    /// touching `i64` types or `flags::INT64` (used when `!host_int64()`).
+    fn src64_halves(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+            return Err("64-bit operand modifiers");
+        }
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let pair = |l: &mut Self, r: Reg, r1: Reg| -> Result<(V, V), Why> {
+            let lo = l.i32_of(inst.read(r).ok_or("an unread operand")?)?;
+            let hi = l.i32_of(inst.read(r1).ok_or("an unread operand")?)?;
+            Ok((lo, hi))
+        };
+        match op {
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
+            Operand::Scalar { code, .. } if code != NULL => {
+                pair(self, Reg::S(code), Reg::S(code + 1))
+            }
+            Operand::Const(k @ 128..=208) => {
+                let x = crate::resource::inline(k).ok_or("a special operand")?;
+                let sext = i64::from(x as i32) as u64;
+                Ok((self.s.m.i32(sext as u32), self.s.m.i32((sext >> 32) as u32)))
+            }
+            Operand::Literal(x) if inst.name().ends_with("_i64") => {
+                let sext = i64::from(x as i32) as u64;
+                Ok((self.s.m.i32(sext as u32), self.s.m.i32((sext >> 32) as u32)))
+            }
+            _ => Ok((self.operand(inst, &op)?, self.s.m.i32(0))),
         }
     }
 
@@ -13455,22 +13645,57 @@ impl<'a> Lower<'a> {
                 }
             }
             "u64" | "i64" => {
-                let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
                 let signed = ty == "i64";
-                let p = match op {
-                    "eq" => pred::EQ,
-                    "ne" | "lg" => pred::NE,
-                    "lt" if signed => pred::SLT,
-                    "le" if signed => pred::SLE,
-                    "gt" if signed => pred::SGT,
-                    "ge" if signed => pred::SGE,
-                    "lt" => pred::IULT,
-                    "le" => pred::IULE,
-                    "gt" => pred::IUGT,
-                    "ge" => pred::IUGE,
-                    _ => return Err("a 64-bit compare"),
-                };
-                self.s.m.cmp(c, p, a, b)
+                if !host_int64() {
+                    let ((a_lo, a_hi), (b_lo, b_hi)) = (self.src64_halves(inst, 0)?, self.src64_halves(inst, 1)?);
+                    let hi_eq = self.s.m.cmp(c, pred::EQ, a_hi, b_hi);
+                    match op {
+                        "eq" => {
+                            let lo_eq = self.s.m.cmp(c, pred::EQ, a_lo, b_lo);
+                            self.s.m.bin(c, Bin::And, hi_eq, lo_eq)
+                        }
+                        "ne" | "lg" => {
+                            let hi_ne = self.s.m.cmp(c, pred::NE, a_hi, b_hi);
+                            let lo_ne = self.s.m.cmp(c, pred::NE, a_lo, b_lo);
+                            self.s.m.bin(c, Bin::Or, hi_ne, lo_ne)
+                        }
+                        "lt" | "le" | "gt" | "ge" => {
+                            let hi_pred = match (op, signed) {
+                                ("lt" | "le", true) => pred::SLT,
+                                ("lt" | "le", false) => pred::IULT,
+                                ("gt" | "ge", true) => pred::SGT,
+                                _ => pred::IUGT,
+                            };
+                            let lo_pred = match op {
+                                "lt" => pred::IULT,
+                                "le" => pred::IULE,
+                                "gt" => pred::IUGT,
+                                _ => pred::IUGE,
+                            };
+                            let hi_cmp = self.s.m.cmp(c, hi_pred, a_hi, b_hi);
+                            let lo_cmp = self.s.m.cmp(c, lo_pred, a_lo, b_lo);
+                            let tie = self.s.m.bin(c, Bin::And, hi_eq, lo_cmp);
+                            self.s.m.bin(c, Bin::Or, hi_cmp, tie)
+                        }
+                        _ => return Err("a 64-bit compare"),
+                    }
+                } else {
+                    let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
+                    let p = match op {
+                        "eq" => pred::EQ,
+                        "ne" | "lg" => pred::NE,
+                        "lt" if signed => pred::SLT,
+                        "le" if signed => pred::SLE,
+                        "gt" if signed => pred::SGT,
+                        "ge" if signed => pred::SGE,
+                        "lt" => pred::IULT,
+                        "le" => pred::IULE,
+                        "gt" => pred::IUGT,
+                        "ge" => pred::IUGE,
+                        _ => return Err("a 64-bit compare"),
+                    };
+                    self.s.m.cmp(c, p, a, b)
+                }
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {

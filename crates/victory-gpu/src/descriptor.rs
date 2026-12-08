@@ -1882,6 +1882,25 @@ pub(crate) fn constant_from_record(words: [u32; 3]) -> Option<(u64, u32)> {
     }
 }
 
+/// If `words` (already checked against [`VIEW_TAG`]) encodes an inline placed
+/// view, returns `(shape_id, address)` without acquiring `VIEWS`.
+#[inline]
+pub(crate) fn placed_inline_parts(words: [u32; 3]) -> Option<(u32, u64)> {
+    if words[2] >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    let p = payload(words[1], words[2]);
+    let address = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let shape = (p >> PLACED_ADDRESS_BITS) as u32;
+    Some((shape, address))
+}
+
+/// Returns the immutable `(unordered, resource_words, view_rest_words)` for
+/// append-only `shape` index `shape`, for thread-local shape caching.
+pub(crate) fn placed_shape_at(shape: u32) -> Option<(bool, [u32; 14], [u32; 14])> {
+    views_read().shapes.get(shape as usize).copied()
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {

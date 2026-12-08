@@ -125,6 +125,37 @@ fn hash_once() -> bool {
     crate::switch::live_or(crate::switch::LiveFlag::TexHashOnce, env)
 }
 
+/// Cadence (in frames) for blind-write hash checks on guarded textures.
+const HASH_EVERY: u64 = 8;
+
+/// Spreads guarded texture hash turns across all [`HASH_EVERY`] buckets by
+/// mixing all bits of the texture's 64 KiB page index instead of taking
+/// `(start >> 16) % 8` directly. Large textures aligned to 512 KiB / 1 MiB /
+/// 2 MiB all have `(start >> 16) & 7 == 0`, which otherwise synchronizes
+/// ~170-210 MB of guarded texture hashing onto the same frame every 8 frames.
+/// `VICTORY_TEX_TURN_SPREAD=0` or `@tex_turn_spread=0` restores legacy turns.
+fn tex_turn_spread() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("VICTORY_TEX_TURN_SPREAD").map_or(true, |v| v.trim() != "0"));
+    crate::switch::live_or(crate::switch::LiveFlag::TexTurnSpread, env)
+}
+
+/// Returns a deterministic bucket in `0..HASH_EVERY` for texture address `start`.
+#[inline]
+fn turn_bucket(start: usize, spread: bool) -> u64 {
+    let page = (start >> 16) as u64;
+    if !spread {
+        return page & (HASH_EVERY - 1);
+    }
+    let mut x = page;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x & (HASH_EVERY - 1)
+}
+
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
@@ -1642,12 +1673,11 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
-                .wrapping_add((start >> 16) as u64)
+                .wrapping_add(turn_bucket(start, tex_turn_spread()))
                 .is_multiple_of(HASH_EVERY);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
@@ -2835,6 +2865,26 @@ mod allocation_costs {
             };
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
+        }
+    }
+
+    #[test]
+    fn turn_bucket_spreads_large_aligned_textures() {
+        for stride in [512usize << 10, 1usize << 20, 2usize << 20, 4usize << 20] {
+            let mut legacy = [0usize; 8];
+            let mut spread = [0usize; 8];
+            for i in 0..64usize {
+                let addr = 0x1_0000_0000usize + i * stride;
+                legacy[super::turn_bucket(addr, false) as usize] += 1;
+                spread[super::turn_bucket(addr, true) as usize] += 1;
+            }
+            assert_eq!(legacy[0], 64, "legacy mode collides on bucket 0 for stride {stride:#x}");
+            for (b, &count) in spread.iter().enumerate() {
+                assert!(
+                    count >= 2 && count <= 18,
+                    "spread bucket {b} skewed ({count}/64) for stride {stride:#x}: {spread:?}"
+                );
+            }
         }
     }
 }

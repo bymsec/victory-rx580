@@ -669,14 +669,20 @@ impl CpuProfile {
 }
 
 /// Returns the active [`CpuProfile`] when `VICTORY_CPU_PROFILE=1` is set, or
-/// `None` (stock defaults unchanged) when unset/0.
+/// automatically on `<= 4` logical-CPU machines (e.g. 4c/4t i5-4570) unless
+/// `VICTORY_CPU_PROFILE=0` disables it. Leaves 6+ thread stock defaults unchanged.
 pub fn cpu_profile() -> Option<CpuProfile> {
     static PROFILE: std::sync::OnceLock<Option<CpuProfile>> = std::sync::OnceLock::new();
     *PROFILE.get_or_init(|| {
-        if !std::env::var_os("VICTORY_CPU_PROFILE").is_some_and(|v| v == "1") {
+        let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
+        let on = match std::env::var("VICTORY_CPU_PROFILE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => cpus <= 4,
+        };
+        if !on {
             return None;
         }
-        let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
         let p = CpuProfile::for_cpus(cpus);
         tracing::info!(
             cpus = p.cpus,
@@ -688,7 +694,7 @@ pub fn cpu_profile() -> Option<CpuProfile> {
             view_records = p.view_records,
             view_make = p.view_make,
             dstorage = p.dstorage,
-            "CPU-count thread profile active (VICTORY_CPU_PROFILE=1)"
+            "CPU-count thread profile active (VICTORY_CPU_PROFILE)"
         );
         Some(p)
     })

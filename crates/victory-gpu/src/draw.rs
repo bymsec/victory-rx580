@@ -4264,29 +4264,39 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        static ASKED_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let asked_ms = *ASKED_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok())
+        });
+        let span_ms = asked_ms.unwrap_or(250);
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
-        // A run made early (`State::early_textures`) has a budget of its
-        // own: its bytes on top of what the frame has spent so far.
-        // (Not `most`: that is the longest wait between looks, used below.)
-        let (span, bytes_at_most) = match PASS_BUDGET.get() {
-            Some((ms, bytes, _)) => {
-                (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
-            }
-            None => (span, per_frame),
-        };
+        let steady = steady_state_textures(frame, HEAP_TEXTURES.load(Ordering::Relaxed), on_time);
+        let pace_on = tex_pace_on();
+        let (pace_bytes, pace_ms) = tex_pace_limits();
+        let pass_budget = PASS_BUDGET.get();
+        let (eff_span_ms, bytes_at_most) = resolve_heap_texture_budget(
+            per_frame,
+            span_ms,
+            catchup,
+            on_time,
+            asked,
+            asked_ms,
+            pass_budget,
+            SPENT.load(Ordering::Relaxed),
+            pace_on,
+            steady,
+            pace_bytes,
+            pace_ms,
+        );
+        let span = std::time::Duration::from_millis(eff_span_ms);
         // (`VICTORY_RESIDENCY=1`, upstream: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let required = pass_budget.is_some_and(|(_, _, bake)| bake);
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
@@ -4441,7 +4451,18 @@ impl State {
             // (`crate::resource::compact`, `VICTORY_TEXTURE_COMPACT=1`).
             let moved = host.texture_slot_moved(index);
             if !room {
+                // Under 4 GB VRAM guard, still admit small placed textures
+                // (<= 256 KiB: character heads/faces/eyes/decals at 512/256 cap)
+                // up to a 16 MiB reserve so character heads do not vanish when
+                // the card hits its budget line.
+                const SMALL_TEX_MAX: u64 = 256 << 10;
+                const SMALL_TEX_RESERVE: u64 = 16 << 20;
+                static SMALL_ADMITTED: AtomicU64 = AtomicU64::new(0);
+                let small_exempt = crate::resource::vram_4gb_guard_on()
+                    && there.is_some_and(|bytes| bytes > 0 && bytes <= SMALL_TEX_MAX)
+                    && SMALL_ADMITTED.load(Ordering::Relaxed) < SMALL_TEX_RESERVE;
                 let has_its_texture = moved
+                    || small_exempt
                     || reupload_when_full()
                         && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
@@ -4458,6 +4479,9 @@ impl State {
                         break;
                     }
                     continue;
+                }
+                if small_exempt && let Some(bytes) = there {
+                    SMALL_ADMITTED.fetch_add(bytes, Ordering::Relaxed);
                 }
                 let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n.is_multiple_of(500) {
@@ -6838,6 +6862,7 @@ impl State {
                     batch_copies.then_some(&mut *copy_batch),
                 );
             let mut fast_view: Option<View> = None;
+            let mut fast_buf_refresh: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6865,25 +6890,45 @@ impl State {
                                 index,
                                 batch_copies.then_some(&mut *copy_batch),
                                 &mut fast_view,
+                                &mut fast_buf_refresh,
                             ) {
                                 if res.needs_readable
                                     && let Some(kind) = res.kind
-                                    && let Some(view) = fast_view.as_ref()
                                 {
-                                    TESTED_DEPTH.set((tested.0, false));
-                                    readable(list, kind, view);
-                                    let depth = TESTED_DEPTH.get().1;
-                                    TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                                    if kind == ResourceType::Srv {
-                                        crate::descriptor::host::note_listed_ready(
-                                            recording,
-                                            words,
-                                            (recording, list.epoch(), tested.0, depth),
-                                        );
+                                    if let Some((shadow, address, len)) = fast_buf_refresh.take() {
+                                        shadow.refresh(list, address, len);
+                                        if kind == ResourceType::Uav {
+                                            if STORES.get() || !write_skip() {
+                                                #[cfg(feature = "diagnostics")]
+                                                crate::host::wide_write(address, len, 0);
+                                                shadow.gpu_writes(list, address, len);
+                                            } else {
+                                                #[cfg(feature = "diagnostics")]
+                                                {
+                                                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                                                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(view) = fast_view.as_ref() {
+                                        TESTED_DEPTH.set((tested.0, false));
+                                        readable(list, kind, view);
+                                        let depth = TESTED_DEPTH.get().1;
+                                        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                        if kind == ResourceType::Srv {
+                                            crate::descriptor::host::note_listed_ready(
+                                                recording,
+                                                words,
+                                                (recording, list.epoch(), tested.0, depth),
+                                            );
+                                        }
+                                        fast_view = None;
                                     }
-                                    fast_view = None;
-                                } else if res.depth_hit {
-                                    TESTED_DEPTH.set((tested.0, true));
+                                } else {
+                                    fast_buf_refresh = None;
+                                    if res.depth_hit {
+                                        TESTED_DEPTH.set((tested.0, true));
+                                    }
                                 }
                                 if let Some(read) = res.mark_texture_tabled
                                     && let Some(title) = title_first
@@ -9355,9 +9400,117 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Whether steady-state bindless texture upload pacing is enabled
+/// (`VICTORY_TEX_PACE=1` or live `@tex_pace=1`; default OFF).
+///
+/// After initial world load settles, suppresses the 3x `catchup` burst
+/// multiplier and caps non-bake per-frame texture staging bytes/ms so sudden
+/// FOV/aim mip-upgrade waves spread smoothly across frames instead of hitching.
+fn tex_pace_on() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("VICTORY_TEX_PACE").is_ok_and(|v| v.trim() != "0"));
+    crate::switch::live_or(crate::switch::LiveFlag::TexPace, env)
+}
+
+/// Steady-state per-frame bindless texture upload caps `(bytes, ms)` when
+/// [`tex_pace_on`] is active (`VICTORY_TEX_PACE_MB`, default `32` MiB;
+/// `VICTORY_TEX_PACE_MS`, default `8` ms; `0` disables that cap).
+fn tex_pace_limits() -> (u64, u64) {
+    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEX_PACE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(32);
+        let ms = std::env::var("VICTORY_TEX_PACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(8);
+        (mb << 20, ms)
+    })
+}
+
+/// Returns `true` once the initial world-load texture backlog has settled so
+/// steady-state pacing does not slow initial scene loading.
+fn steady_state_textures(frame: u64, uploaded_so_far: u64, on_time: usize) -> bool {
+    use std::sync::atomic::AtomicBool;
+    static FIRST_UPLOAD_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static BOOT_DRAINED: AtomicBool = AtomicBool::new(false);
+    if BOOT_DRAINED.load(Ordering::Relaxed) {
+        return true;
+    }
+    if uploaded_so_far == 0 {
+        return false;
+    }
+    let first = match FIRST_UPLOAD_FRAME.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => frame,
+        Err(prev) => prev,
+    };
+    let settled = (uploaded_so_far >= 2000 && on_time < 512)
+        || (uploaded_so_far >= 1000 && frame.saturating_sub(first) >= 180);
+    if settled {
+        BOOT_DRAINED.store(true, Ordering::Relaxed);
+    }
+    settled
+}
+
+/// Resolves `(span_ms, bytes_at_most)` for one [`State::heap_textures`] pass.
+#[allow(clippy::too_many_arguments)]
+fn resolve_heap_texture_budget(
+    per_frame: u64,
+    span_ms: u64,
+    catchup: bool,
+    on_time: usize,
+    asked_mb: Option<u64>,
+    asked_ms: Option<u64>,
+    pass_budget: Option<(u64, u64, bool)>,
+    spent: u64,
+    pace_on: bool,
+    steady: bool,
+    pace_bytes: u64,
+    pace_ms: u64,
+) -> (u64, u64) {
+    let bake = pass_budget.is_some_and(|(_, _, b)| b);
+    let pace_active = pace_on && steady && !bake;
+
+    // Suppress 3x catchup bursts in steady-state gameplay when pacing is active.
+    let (mut eff_bytes, mut eff_ms) = if catchup && on_time >= 1024 && !pace_active {
+        (per_frame.saturating_mul(3), span_ms.saturating_mul(3))
+    } else {
+        (per_frame, span_ms)
+    };
+
+    if pace_active {
+        if asked_mb.is_none() && pace_bytes > 0 {
+            eff_bytes = eff_bytes.min(pace_bytes);
+        }
+        if asked_ms.is_none() && pace_ms > 0 {
+            eff_ms = eff_ms.min(pace_ms);
+        }
+    }
+
+    match pass_budget {
+        Some((ms, bytes, true)) => (ms, spent.saturating_add(bytes)),
+        Some((ms, bytes, false)) => {
+            if pace_active {
+                let cap_ms = if asked_ms.is_none() && pace_ms > 0 { ms.min(pace_ms) } else { ms };
+                let cap_bytes = if asked_mb.is_none() && pace_bytes > 0 {
+                    spent.saturating_add(bytes).min(eff_bytes)
+                } else {
+                    spent.saturating_add(bytes)
+                };
+                (cap_ms, cap_bytes)
+            } else {
+                (ms, spent.saturating_add(bytes))
+            }
+        }
+        None => (eff_ms, eff_bytes),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{resolve_heap_texture_budget, staging_budget_per_frame};
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
@@ -9374,6 +9527,53 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn tex_pace_caps_steady_state_without_slowing_boot_or_bake() {
+        const MIB: u64 = 1 << 20;
+        // Legacy (pace OFF): 3x catchup active when on_time >= 1024.
+        assert_eq!(
+            resolve_heap_texture_budget(
+                192 * MIB, 250, true, 1500, None, None, None, 0, false, true, 32 * MIB, 8
+            ),
+            (750, 576 * MIB)
+        );
+        // Boot (!steady) with pace ON: preserves full 3x catchup for fast world load.
+        assert_eq!(
+            resolve_heap_texture_budget(
+                192 * MIB, 250, true, 1500, None, None, None, 0, true, false, 32 * MIB, 8
+            ),
+            (750, 576 * MIB)
+        );
+        // Steady-state with pace ON: suppresses 3x catchup and caps to 32 MiB / 8 ms.
+        assert_eq!(
+            resolve_heap_texture_budget(
+                192 * MIB, 250, true, 2000, None, None, None, 0, true, true, 32 * MIB, 8
+            ),
+            (8, 32 * MIB)
+        );
+        // Non-bake early_textures under steady-state pace ON: clamps to frame cap.
+        assert_eq!(
+            resolve_heap_texture_budget(
+                192 * MIB, 250, true, 2000, None, None, Some((12, 64 * MIB, false)), 0, true, true, 32 * MIB, 8
+            ),
+            (8, 32 * MIB)
+        );
+        // Bake draw under steady-state pace ON: never throttled.
+        assert_eq!(
+            resolve_heap_texture_budget(
+                192 * MIB, 250, true, 2000, None, None, Some((8000, 2 << 30, true)), 16 * MIB, true, true, 32 * MIB, 8
+            ),
+            (8000, (2 << 30) + 16 * MIB)
+        );
+        // Explicit VICTORY_TEXTURE_STAGE_MB / MS overrides still respected.
+        assert_eq!(
+            resolve_heap_texture_budget(
+                64 * MIB, 20, true, 2000, Some(64), Some(20), None, 0, true, true, 32 * MIB, 8
+            ),
+            (20, 64 * MIB)
+        );
     }
 }
 

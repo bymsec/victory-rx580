@@ -121,10 +121,10 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
     barycentrics_supported, emu_fast_on, emu_indexed_on, emu_pack_on, emu_vs_cull_on, emulate_mesh,
-    hdr_clamp, host_min_wave, host_settings,
-    mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, pascal_bary_on,
-    set_barycentrics_supported, set_emulate_mesh, set_host_max_wave, set_host_min_wave,
-    set_host_rdna, set_thread_max_wave, table_slot_words,
+    hdr_clamp, host_int64, host_min_wave, host_settings,
+    mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, nvidia_guard_all_direct,
+    pascal_bary_on, set_barycentrics_supported, set_emulate_mesh, set_host_int64,
+    set_host_max_wave, set_host_min_wave, set_host_rdna, set_thread_max_wave, table_slot_words,
 };
 pub use rect::rect_list_gs;
 
@@ -446,6 +446,12 @@ pub fn translation_fingerprint() -> Vec<u8> {
         out.extend_from_slice(b"NV_DIRECT_TITLE_GUARD_V2");
         out.extend_from_slice(&first.to_le_bytes());
         out.extend_from_slice(&null.to_le_bytes());
+        if lower::nvidia_guard_all_direct() {
+            out.extend_from_slice(b"NV_GUARD_ALL_DIRECT_V1");
+        }
+    }
+    if !lower::host_int64() {
+        out.extend_from_slice(b"NO_INT64_V1");
     }
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());

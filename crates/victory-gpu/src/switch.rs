@@ -141,10 +141,27 @@ pub(crate) enum LiveFlag {
     // 12-07 GPU9: runtime hand-written HLSL shader replacement (`shader-replace/`
     // folder, `VICTORY_SHADER_REPLACE`, default ON since 12-07, `VICTORY_AB`-compatible).
     ShaderReplace = 62,
+    // 12-08: direct placed-buffer fast path under `@tables_fast=1` — thread-local
+    // append-only shape cache, 2-hit promotion filter so transient ring-buffer
+    // placed views write directly without polluting `made_persistent`, and
+    // single-lookup shadow refresh (`VICTORY_PLACED_BUF_FAST`, default ON).
+    PlacedBufFast = 63,
+    // 12-08: mix full 64 KiB page index when picking a guarded texture's
+    // 1-in-8 hash turn so 512 KiB+ aligned textures do not all collide on
+    // `frame % 8 == 0` (`VICTORY_TEX_TURN_SPREAD`, default ON).
+    TexTurnSpread = 64,
+    // 12-08: pace steady-state bindless texture uploads after initial world
+    // load settles (disables in-world 3x catchup and caps per-frame upload
+    // bytes/ms; `VICTORY_TEX_PACE`, default OFF).
+    TexPace = 65,
+    // 12-08: 4 GB VRAM safety guard (adaptive target reserve, over-budget fast
+    // dedicated eviction, transient-OOM texture retry, and small face/head
+    // texture admission reserve; `VICTORY_VRAM_4GB_GUARD`, auto-ON <= 4.5 GiB).
+    Vram4gbGuard = 66,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 63;
+const LIVE_COUNT: usize = 67;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -211,6 +228,10 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("denormals", LiveFlag::Denormals),
     ("priority_boost", LiveFlag::PriorityBoost),
     ("shader_replace", LiveFlag::ShaderReplace),
+    ("placed_buf_fast", LiveFlag::PlacedBufFast),
+    ("tex_turn_spread", LiveFlag::TexTurnSpread),
+    ("tex_pace", LiveFlag::TexPace),
+    ("vram_4gb_guard", LiveFlag::Vram4gbGuard),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.
@@ -320,6 +341,10 @@ impl LiveFlag {
             Self::Denormals => "VICTORY_DENORMALS",
             Self::PriorityBoost => "VICTORY_PRIORITY_BOOST",
             Self::ShaderReplace => "VICTORY_SHADER_REPLACE",
+            Self::PlacedBufFast => "VICTORY_PLACED_BUF_FAST",
+            Self::TexTurnSpread => "VICTORY_TEX_TURN_SPREAD",
+            Self::TexPace => "VICTORY_TEX_PACE",
+            Self::Vram4gbGuard => "VICTORY_VRAM_4GB_GUARD",
             _ => return None,
         })
     }

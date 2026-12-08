@@ -1958,7 +1958,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             },
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // Under 4 GB VRAM guard, do not permanently latch `refused` on
+            // title-filled textures that hit a transient OOM during interior
+            // transitions so character heads/faces recover after eviction.
+            if !(vram_4gb_guard_on() && fills(&r.desc)) {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -2212,6 +2217,26 @@ pub(crate) fn small_vram_profile(budget_bytes: Option<u64>) -> bool {
     budget_bytes.is_some_and(|b| b > 0 && b <= SMALL_VRAM_CAP_BYTES)
 }
 
+/// 4 GB VRAM safety guard (`VICTORY_VRAM_4GB_GUARD` / live `@vram_4gb_guard`):
+/// auto-ON when the local VRAM budget is <= 4.5 GiB (4 GB profile), OFF on
+/// 6 GB/8 GB+ cards unless explicitly enabled.
+#[cfg(windows)]
+pub(crate) fn vram_4gb_guard_on() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var_os("VICTORY_VRAM_4GB_GUARD").map(|v| v != "0")
+    });
+    let default = match env {
+        Some(v) => v,
+        None => {
+            let budget = crate::host::vram_budget_cap()
+                .or_else(|| crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b));
+            small_vram_profile(budget)
+        }
+    };
+    crate::switch::live_or(crate::switch::LiveFlag::Vram4gbGuard, default)
+}
+
 /// Safe texture visibility & 4 GB L0 sweep guard (`VICTORY_SAFE_TEXTURE_SHOW`):
 /// default ON only for the 4 GB profile (local VRAM budget <= 4.5 GiB), OFF on
 /// 8 GB+ cards unless set explicitly (`=1` / `=0`).
@@ -2332,13 +2357,25 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let most = match asked {
+        Some(bytes) => bytes,
+        None if vram_4gb_guard_on() => {
+            // Scale target reserve to a quarter of the 4 GB budget (<= 850 MiB)
+            // instead of reserving 3,072 MiB out of a 3,400 MiB card.
+            let budget = crate::host::vram_budget_cap()
+                .or_else(|| crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b))
+                .unwrap_or(3400 << 20);
+            (budget / 4).min(3072 << 20)
+        }
+        None => 3072 << 20,
+    };
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
@@ -2696,7 +2733,13 @@ pub(crate) fn let_go_idle() -> bool {
     let floor = *FLOOR.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_IDLE_FLOOR_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
     });
-    let idle_ms = idle_ms.max(floor);
+    // On 4 GB cards, if dedicated VRAM actually exceeds the adapter budget
+    // (imminent OOM crash entering interiors), cap the dedicated idle floor to
+    // 3 s so outdoor textures evict promptly instead of pinning VRAM for 20 s.
+    let hard_over = vram_4gb_guard_on()
+        && memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget);
+    let effective_floor = if hard_over { floor.min(3_000) } else { floor };
+    let idle_ms = idle_ms.max(effective_floor);
     let safe_show = safe_texture_show();
     let now = crate::host::moment();
     let (l0_idle_ms, l0_most) = if safe_show {
