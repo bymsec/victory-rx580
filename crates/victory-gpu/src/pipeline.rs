@@ -599,6 +599,7 @@ fn skips_read() -> u32 {
             crate::read_live_audio(text);
             crate::igpu_fg::read_live(text);
             crate::frame::cap::read_live(text);
+            crate::frame::dt_clamp::read_live(text);
             #[cfg(windows)]
             crate::host::read_live_mesh_batch(text);
             crate::compose::read_live(text);

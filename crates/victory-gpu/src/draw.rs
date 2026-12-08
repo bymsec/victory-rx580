@@ -5459,19 +5459,35 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{
+            AIR, DEPTH, DEPTH_LEGACY, LIGHT, LIGHT_CB, RADIANCE, REFLECT_DEPTH, ROUGH_SPEC, ROUGH_SPEC_CB, Role,
+            STENCIL, Views, floor_gloss_fix_on,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        let gloss_fix = floor_gloss_fix_on();
+        if matches!(role, Role::Reflect(_)) && !gloss_fix {
+            return false;
+        }
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
-        let at = match role {
-            Role::Resolve => LIGHT,
-            Role::Radiance => RADIANCE,
-            Role::Air => AIR,
+        let image = match role {
+            Role::Resolve { cb } => entry(ResourceType::Uav, if cb { LIGHT_CB } else { LIGHT }),
+            Role::Radiance => entry(ResourceType::Uav, RADIANCE),
+            Role::Air => entry(ResourceType::Uav, AIR),
+            Role::Reflect(kind) => {
+                kind.slots().iter().find_map(|&at| entry(ResourceType::Uav, at).filter(|(d, _)| d.Format.0 == 42))
+            }
         };
-        let image = entry(ResourceType::Uav, at);
         let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
+            Role::Resolve { .. } => {
+                if gloss_fix {
+                    entry(ResourceType::Srv, DEPTH).or_else(|| entry(ResourceType::Srv, DEPTH_LEGACY))
+                } else {
+                    entry(ResourceType::Srv, DEPTH_LEGACY)
+                }
+            }
+            Role::Reflect(_) => entry(ResourceType::Srv, REFLECT_DEPTH),
             Role::Radiance | Role::Air => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
@@ -5479,15 +5495,48 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve { .. } | Role::Reflect(_)) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        let depth_ok = if matches!(role, Role::Reflect(_)) {
+            seen.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && seen.Width >= of.Width && seen.Height >= of.Height
+        } else {
+            (seen.Width, seen.Height) == (of.Width, of.Height)
+        };
+        if of.Format.0 != format || !depth_ok || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
+        let stencil = (gloss_fix && matches!(role, Role::Resolve { .. }))
+            .then(|| {
+                entry(ResourceType::Srv, STENCIL)
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && matches!(d.Format.0, 19 | 20 | 21 | 44 | 45 | 47)
+                            && d.Width >= of.Width
+                            && d.Height >= of.Height
+                    })
+                    .map(|(_, h)| h)
+            })
+            .flatten();
+        let rough_spec = if gloss_fix {
+            match role {
+                Role::Resolve { cb } => entry(ResourceType::Uav, if cb { ROUGH_SPEC_CB } else { ROUGH_SPEC })
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && d.Format.0 == 42
+                            && (d.Width, d.Height) == (of.Width, of.Height)
+                    })
+                    .map(|(_, h)| h),
+                _ => None,
+            }
+        } else {
+            None
+        };
         crate::ambient::after(list, role, &Views {
             image,
             depth,
+            stencil,
+            rough_spec,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
         })
@@ -8754,6 +8803,13 @@ impl State {
         if kind == DISPATCH {
             list.mark_uav_dirty();
             self.buffers_written();
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on()
+                && self.ambient(list, p, role)
+            {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         } else {
             self.drew(list, Some(p));
         }

@@ -176,10 +176,26 @@ pub(crate) enum LiveFlag {
     ResidencyPriority = 74,
     // FORKS-SWEEP (Nextena b0c73bd): back off futile 1 s pressure trims for 10 s.
     TrimBackoff = 75,
+    // 12-08: fix shiny/wet indoor floors and glowing blue-white eyes under no-RT:
+    // fix Resolve depth slot (0,464 stencil -> 0,688 depth), cache per-pixel
+    // stencil bit-3 interior mask, clamp rough-specular GI (1,160/168) and
+    // smooth reflections (CS_TemporalResolve*_Opaque via execute_indirect) on
+    // interior pixels (`VICTORY_FLOOR_GLOSS_FIX`, default ON).
+    FloorGlossFix = 76,
+    // 12-08: prevent black/brown screen collapse when looking down / away from sun:
+    // upward-only jump in `mean()`, default floor 0.04 when `VICTORY_AMBIENT_FLOOR`
+    // is unset, NaN/Inf sanitization, and floor-guarded `top` clamp in `raise()`
+    // (`VICTORY_AMBIENT_SAFE`, default ON).
+    AmbientSafe = 77,
+    // 12-08: prevent grey screen / missing pause menu when two-plane UI composer
+    // rejects a plane or fails to build/record: warn loudly and fall back to
+    // drawing the UI overlay directly onto the scene (`VICTORY_UI_PLANE_FALLBACK`,
+    // default ON).
+    UiPlaneFallback = 78,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 76;
+const LIVE_COUNT: usize = 79;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -259,6 +275,9 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("vrs_tier1", LiveFlag::VrsTier1),
     ("residency_priority", LiveFlag::ResidencyPriority),
     ("trim_backoff", LiveFlag::TrimBackoff),
+    ("floor_gloss_fix", LiveFlag::FloorGlossFix),
+    ("ambient_safe", LiveFlag::AmbientSafe),
+    ("ui_plane_fallback", LiveFlag::UiPlaneFallback),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.

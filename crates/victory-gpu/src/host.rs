@@ -13764,6 +13764,8 @@ struct Presenter {
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
+    /// Fallback single-plane UI overlay painter (`@ui_plane_fallback`).
+    overlay_blit: Option<crate::compose::OverlayBlit>,
     panel: panel::Panel,
 }
 
@@ -14410,18 +14412,53 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        self.present_planes_inner(texture, state, overlay, frame, true)
+    }
+
+    fn present_planes_inner(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+        allow_primary: bool,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let planes = overlay.and_then(|(over, over_state)| {
-            // SAFETY: a live overlay resource.
-            let over_desc = unsafe { over.GetDesc() };
-            Some((
-                over,
-                D3D12_RESOURCE_STATES(over_state as i32),
-                crate::compose::view(&desc)?,
-                crate::compose::view(&over_desc)?,
-            ))
-        });
+        let fallback_on = crate::compose::ui_plane_fallback_on();
+        let over_desc = overlay.map(|(over, _)| unsafe { over.GetDesc() });
+        let planes = if allow_primary {
+            overlay.and_then(|(over, over_state)| {
+                let od = over_desc.as_ref()?;
+                Some((
+                    over,
+                    D3D12_RESOURCE_STATES(over_state as i32),
+                    crate::compose::view(&desc)?,
+                    crate::compose::view(od)?,
+                ))
+            })
+        } else {
+            None
+        };
+        if allow_primary && overlay.is_some() && planes.is_none() {
+            static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = WARNED.fetch_add(1, Ordering::Relaxed);
+            if n < 8 || n % 600 == 0 {
+                let od = over_desc.as_ref().unwrap();
+                tracing::warn!(
+                    frame,
+                    base_format = desc.Format.0,
+                    base_flags = desc.Flags.0,
+                    base_size = ?(desc.Width, desc.Height),
+                    over_format = od.Format.0,
+                    over_flags = od.Flags.0,
+                    over_size = ?(od.Width, od.Height),
+                    fallback = fallback_on,
+                    "two-plane compose view rejected; {}",
+                    if fallback_on { "using direct UI overlay fallback" } else { "dropping overlay plane" }
+                );
+            }
+        }
         let format = if planes.is_some() {
             DXGI_FORMAT_R8G8B8A8_UNORM
         } else {
@@ -14475,6 +14512,7 @@ impl Host {
                             p.output = out;
                             if p.format != format {
                                 p.composer = None;
+                                p.overlay_blit = None;
                             }
                             (p.width, p.height, p.format) = (width, height, format);
                         }
@@ -14505,9 +14543,14 @@ impl Host {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
+                    if fallback_on {
+                        tracing::warn!(error = %e, "two-plane composer not made; falling back to direct UI overlay draw");
+                        drop(presenter);
+                        return self.present_planes_inner(texture, state_u32, overlay, frame, false);
+                    }
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes_inner(texture, state_u32, None, frame, false);
                 }
             }
         }
@@ -14527,6 +14570,7 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.overlay_blit = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
@@ -14548,9 +14592,14 @@ impl Host {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
+                    if fallback_on {
+                        tracing::warn!(error = %e, "two-plane composer not made after resize; falling back to direct UI overlay draw");
+                        drop(presenter);
+                        return self.present_planes_inner(texture, state_u32, overlay, frame, false);
+                    }
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes_inner(texture, state_u32, None, frame, false);
                 }
             }
         }
@@ -14618,8 +14667,12 @@ impl Host {
                         copy.close();
                         drop(back);
                         drop(presenter);
+                        if fallback_on {
+                            tracing::warn!(%err, "could not record display composite; falling back to direct UI overlay draw");
+                            return self.present_planes_inner(texture, state_u32, overlay, frame, false);
+                        }
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes_inner(texture, state_u32, None, frame, false);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -14664,6 +14717,89 @@ impl Host {
                 ));
                 list.ResourceBarrier(&pre);
                 list.CopyResource(&back, texture);
+                if fallback_on
+                    && let Some((over, over_state_u32)) = overlay
+                    && let Some(od) = over_desc.as_ref()
+                {
+                    if let Some((srv_fmt, needs_copy)) = crate::compose::view_fallback(od) {
+                        if p.overlay_blit.is_none() {
+                            match crate::compose::OverlayBlit::new(self, format) {
+                                Ok(b) => p.overlay_blit = Some(b),
+                                Err(err) => {
+                                    static ERR_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    let n = ERR_WARN.fetch_add(1, Ordering::Relaxed);
+                                    if n < 4 || n % 600 == 0 {
+                                        tracing::warn!(%err, format = format.0, "UI overlay fallback painter not made");
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(blit) = p.overlay_blit.as_mut() {
+                            copy.keep(over);
+                            list.ResourceBarrier(&[transition(
+                                &back,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            )]);
+                            let compose_slot = slot.map_or(0, |i| i + 1);
+                            match blit.record(
+                                self,
+                                compose_slot,
+                                list,
+                                over,
+                                od,
+                                D3D12_RESOURCE_STATES(over_state_u32 as i32),
+                                srv_fmt,
+                                needs_copy,
+                                &back,
+                                (width, height),
+                            ) {
+                                Ok(scratch) => {
+                                    if let Some(ref s) = scratch {
+                                        copy.keep(s);
+                                    }
+                                    static FB_ONCE: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    if !FB_ONCE.swap(true, Ordering::Relaxed) {
+                                        tracing::warn!(
+                                            frame,
+                                            width,
+                                            height,
+                                            over_format = od.Format.0,
+                                            needs_copy,
+                                            "UI plane fallback active: drawing overlay directly onto scene"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    static REC_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    let n = REC_WARN.fetch_add(1, Ordering::Relaxed);
+                                    if n < 4 || n % 600 == 0 {
+                                        tracing::warn!(%err, "UI overlay fallback record failed");
+                                    }
+                                }
+                            }
+                            list.ResourceBarrier(&[transition(
+                                &back,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                        }
+                    } else {
+                        static UNSUP_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = UNSUP_WARN.fetch_add(1, Ordering::Relaxed);
+                        if n < 4 || n % 600 == 0 {
+                            tracing::warn!(
+                                frame,
+                                over_format = od.Format.0,
+                                over_flags = od.Flags.0,
+                                over_dim = od.Dimension.0,
+                                over_samples = od.SampleDesc.Count,
+                                "UI overlay fallback cannot sample overlay plane"
+                            );
+                        }
+                    }
+                }
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
@@ -14916,6 +15052,7 @@ impl Host {
             hwnd,
             meter: Meter::new(),
             composer: None,
+            overlay_blit: None,
             panel: panel::Panel::new(),
         })
     }

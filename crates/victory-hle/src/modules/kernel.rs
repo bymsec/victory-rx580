@@ -700,6 +700,107 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Monotonic piecewise-linear virtual `QueryPerformanceCounter` clock used
+/// only when `VICTORY_MAX_FRAME_DT_MS` / `@max_frame_dt=<ms>` is active.
+///
+/// Within `0..max_dt` of a frame, virtual time advances 1.0x real time (zero
+/// slowdown at normal frame rates); past `max_dt` in a slow frame, virtual
+/// time advances at 0.05x real time with remainder carry so spin-waits and
+/// timeouts always terminate while boat/water physics never see giant `dt`.
+struct VirtualQpc {
+    inited: bool,
+    last_real: i64,
+    last_virt: i64,
+    last_frame: u64,
+    frame_full_used: i64,
+    excess_rem: i64,
+}
+
+impl VirtualQpc {
+    const fn new() -> Self {
+        Self {
+            inited: false,
+            last_real: 0,
+            last_virt: 0,
+            last_frame: 0,
+            frame_full_used: 0,
+            excess_rem: 0,
+        }
+    }
+
+    fn advance(&mut self, real: i64, freq: i64, frame: u64, max_ms: f32) -> i64 {
+        if !self.inited {
+            self.inited = true;
+            self.last_real = real;
+            self.last_virt = real;
+            self.last_frame = frame;
+            self.frame_full_used = 0;
+            self.excess_rem = 0;
+            return real;
+        }
+        let dr = real.saturating_sub(self.last_real).max(0);
+        self.last_real = real;
+        if frame != self.last_frame {
+            self.last_frame = frame;
+            self.frame_full_used = 0;
+        }
+        // Keep boot/loading (`frame == 0`) and live-disabled (`max_ms <= 0`) at 1:1
+        // so the virtual clock stays strictly continuous with zero jump.
+        if dr == 0 || frame == 0 || max_ms <= 0.0 || freq <= 0 {
+            self.last_virt = self.last_virt.saturating_add(dr);
+            return self.last_virt;
+        }
+        let max_ticks = ((f64::from(max_ms) * 0.001) * (freq as f64)).round().max(1.0) as i64;
+        let rem = max_ticks.saturating_sub(self.frame_full_used).max(0);
+        let full = dr.min(rem);
+        let excess = dr - full;
+        self.frame_full_used = self.frame_full_used.saturating_add(full);
+        let slow = if excess > 0 {
+            let num = self.excess_rem.saturating_add(excess);
+            self.excess_rem = num % 20;
+            num / 20
+        } else {
+            0
+        };
+        self.last_virt = self.last_virt.saturating_add(full).saturating_add(slow);
+        self.last_virt
+    }
+}
+
+static QPC_CLAMP_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static QPC_STATE: std::sync::Mutex<VirtualQpc> = std::sync::Mutex::new(VirtualQpc::new());
+
+/// Overrides `QueryPerformanceCounter` when `@max_frame_dt` /
+/// `VICTORY_MAX_FRAME_DT_MS` is active; passes straight through to the host
+/// with zero overhead when never enabled.
+pub extern "system" fn QueryPerformanceCounter(out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let max_ms = victory_gpu::max_frame_dt_ms();
+    if max_ms <= 0.0 && !QPC_CLAMP_USED.load(std::sync::atomic::Ordering::Relaxed) {
+        return host::query_performance_counter(out);
+    }
+    if max_ms > 0.0 {
+        QPC_CLAMP_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut real = 0i64;
+    let ok = host::query_performance_counter(&mut real);
+    if ok == 0 {
+        return 0;
+    }
+    static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let freq = *FREQ.get_or_init(host::query_performance_frequency);
+    let frame = victory_gpu::frames_begun();
+    let virt = {
+        let mut st = QPC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.advance(real, freq, frame, max_ms)
+    };
+    // SAFETY: checked non-null; the title passes a writable LARGE_INTEGER pointer.
+    unsafe { out.write(virt) };
+    ok
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -709,6 +810,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-processtopology-*",
+            "api-ms-win-core-profile-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -740,6 +842,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetProcessPriorityBoost),
             hle_export!(CreateThread),
             hle_export!(SetThreadGroupAffinity),
+            hle_export!(QueryPerformanceCounter),
         ],
     }
 }
@@ -844,6 +947,18 @@ mod host {
         unsafe { TerminateProcess(process, code) }
     }
 
+    pub(super) fn query_performance_counter(out: *mut i64) -> i32 {
+        // SAFETY: forwarding non-null output pointer to host `QueryPerformanceCounter`.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(out) }
+    }
+
+    pub(super) fn query_performance_frequency() -> i64 {
+        let mut freq = 0i64;
+        // SAFETY: stack local output pointer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut freq) };
+        freq.max(1)
+    }
+
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
@@ -938,6 +1053,18 @@ mod host {
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
         std::process::exit(code as i32)
+    }
+
+    pub(super) fn query_performance_counter(out: *mut i64) -> i32 {
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(0) };
+        }
+        1
+    }
+
+    pub(super) fn query_performance_frequency() -> i64 {
+        10_000_000
     }
 
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
@@ -1163,5 +1290,40 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[test]
+    fn virtual_qpc_is_monotonic_and_clamps_slow_frames() {
+        const FREQ: i64 = 10_000_000; // 10 MHz -> 10,000 ticks/ms
+        let ms = |n: i64| n * 10_000;
+        let mut q = VirtualQpc::new();
+
+        // Boot (`frame == 0`): 1:1 even over long stretches.
+        assert_eq!(q.advance(ms(1000), FREQ, 0, 33.0), ms(1000));
+        assert_eq!(q.advance(ms(1500), FREQ, 0, 33.0), ms(1500));
+
+        // Normal 30+ fps (`frame == 1`, 20 ms <= 33 ms): zero slowdown.
+        assert_eq!(q.advance(ms(1520), FREQ, 1, 33.0), ms(1520));
+
+        // Slow frame (`frame == 2`, 150 ms with 33 ms cap): 33 ms + 0.05 * 117 ms = 38.85 ms.
+        let v_before = q.advance(ms(1520), FREQ, 2, 33.0);
+        let v_after = q.advance(ms(1670), FREQ, 2, 33.0);
+        assert_eq!(v_after - v_before, ms(33) + (ms(117) / 20));
+
+        // Tight spin-wait inside the same slow frame still advances monotonically at 0.05x.
+        let mut prev = v_after;
+        let mut real = ms(1670);
+        for _ in 0..1000 {
+            real += 100; // +10 us per poll -> 10 ms total
+            let cur = q.advance(real, FREQ, 2, 33.0);
+            assert!(cur >= prev);
+            prev = cur;
+        }
+        assert!(prev > v_after, "spin-wait must still make forward progress");
+        assert_eq!(prev - v_after, ms(10) / 20);
+
+        // Live-toggled OFF (`max_ms == 0.0`): 1:1 continuous without jumping.
+        let v_off = q.advance(real + ms(50), FREQ, 3, 0.0);
+        assert_eq!(v_off - prev, ms(50));
     }
 }
