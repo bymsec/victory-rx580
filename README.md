@@ -10,6 +10,8 @@ It is built on **Simo's fork of [VIctory](https://github.com/Marvisak/VIctory)**
 > [!IMPORTANT]
 > **No game files are included and none ever will be.** You need your own legally owned copy of the game files.
 
+> **Unofficial community project.** Not affiliated with Rockstar Games, Take-Two Interactive, Microsoft, AMD or NVIDIA. "GTA VI" / "Grand Theft Auto VI" are trademarks of their respective owners; they are mentioned here only to describe what this project works with.
+
 ---
 
 ## 1. What you need
@@ -153,6 +155,17 @@ Old Wolf is Windows only. For Linux (Proton) there is a community guide: **[LINU
 ## For developers
 
 Technical notes, measurements and all `VICTORY_*` switches: **[rx580/NOTES.md](rx580/NOTES.md)**. Build with `cargo build --release -p victory`, run with `rx580/run_rx580.ps1`.
+
+## Other GPUs: GTX 1050 (Pascal) and Turing/Ampere
+
+Contributors have also worked on two other hardware paths. Status, honestly:
+
+| GPU | Status |
+|---|---|
+| **NVIDIA GTX 1050 2 GB (Pascal)** | Shader translation fully validated offline on the real card (26,084/26,084 programs, mesh shaders emulated in compute, barycentrics via a Geometry Shader producer). The 2019-frame `E_OUTOFMEMORY` was fixed. Earlier runs of related builds measured ~1.0-1.5 FPS — the GPU is saturated, that is a hardware ceiling. The final binary itself was never launched into the game on the test machine (no game executable available there). Details: `BUILD-STATUS-GTX1050.txt`. |
+| **RTX 2060 / 3050 (Turing), RTX 3060+ (Ampere)** | The `--target-turing` path (native mesh shaders + hardware `SV_Barycentrics`) is implemented and validated offline, but **has not been run on real hardware**. No FPS numbers exist yet. If you test it, please open an issue with actual measurements. |
+
+Releases for these profiles (launchers + configs, same honest notes) are on the Releases page. No performance is promised for hardware that has not been measured.
 
 ## License
 
