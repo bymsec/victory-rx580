@@ -1446,11 +1446,22 @@ impl PendingIgpuInit {
             FgDevice::Igpu => {
                 // SAFETY: valid primary D3D12 device.
                 let primary_luid = unsafe { host.device.GetAdapterLuid() };
+                let primary_dev = SendDevice(host.device.clone());
                 std::thread::Builder::new()
                     .name("victory-igpu-init".into())
                     .spawn(move || {
-                        let res = prepare_igpu_background(primary_luid, format, hierarchical, multiplier)
-                            .map(PreparedFg::Igpu);
+                        // 12-08: with no real second GPU, frame gen on the graphics card itself.
+                        // Before, the user's PC (Intel UHD 630 not listed by DXGI) got the
+                        // Microsoft Basic Render Driver: frame gen ran in software on the CPU
+                        // (D3D10Warp 37 % of the game's CPU time) and real fps fell 10 -> 5.
+                        let res = match prepare_igpu_background(primary_luid, format, hierarchical, multiplier) {
+                            Ok(p) => Ok(PreparedFg::Igpu(p)),
+                            Err(error) => {
+                                tracing::warn!(%error, "iGPU frame gen not possible: frame gen runs on the graphics card instead");
+                                prepare_same_card_background(primary_dev.0, format, hierarchical, multiplier)
+                                    .map(PreparedFg::Same)
+                            }
+                        };
                         let _ = tx.send(res);
                     })
             }
@@ -1653,7 +1664,9 @@ fn select_secondary_adapter(primary_luid: LUID) -> Option<(IDXGIAdapter1, String
         while let Ok(adapter) = factory.EnumAdapters1(i) {
             i += 1;
             let Ok(desc) = adapter.GetDesc1() else { continue };
-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            // Vendor 0x1414 = Microsoft (Basic Render / Basic Display Driver, WARP): not always
+            // flagged as software (12-08: picked on an i5-9600K + RX 580, frame gen ran on the CPU).
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == 0x1414 {
                 continue;
             }
             if desc.AdapterLuid.LowPart == primary_luid.LowPart

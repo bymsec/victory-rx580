@@ -180,21 +180,49 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
             });
         }
     }
-    let mut bad = HashMap::new();
-    loop {
-        match Lower::new(parts, &bad).run(counted) {
-            Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
-                    return Err(ShaderError::Unsupported {
-                        offset: 0,
-                        what: "a phi that does not settle",
-                    });
+    let once = || {
+        let mut bad = HashMap::new();
+        loop {
+            match Lower::new(parts, &bad).run(counted) {
+                Ok(l) => return Ok(l),
+                Err(Stop::Retry(v, why)) => {
+                    if bad.insert(v, why).is_some() {
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "a phi that does not settle",
+                        });
+                    }
                 }
+                Err(Stop::Fail(e)) => return Err(e),
             }
-            Err(Stop::Fail(e)) => return Err(e),
         }
+    };
+    // Mesh as vertex shader: the vertex shader binds what the compute pass
+    // binds (its root signature is made of the compute pass's), so it may
+    // read nothing the compute pass does not.
+    let sub = |v: &[u8], c: &[u8]| v.iter().all(|x| c.contains(x));
+    if let StageIo::Ms(ms) = &parts.native.io
+        && emulate_mesh()
+        && mesh_vs_on()
+        && emu_fast_on()
+        && emu_indexed_on()
+        && parts.prims.is_empty()
+        && ms.max_vertices <= 512
+        && let Ok(vs) = with_flag(&MESH_VS, &once)
+        && vs.wave_size.is_none()
+        && let Ok(mut cs) = with_flag(&MESH_IDX, &once)
+        && vs.user_data.iter().all(|u| cs.user_data.contains(u))
+        && cs.samplers.starts_with(&vs.samplers)
+        && sub(&vs.root_cbvs[..], &cs.root_cbvs[..])
+        && sub(&vs.root_srvs[..], &cs.root_srvs[..])
+        && sub(&vs.root_uavs[..], &cs.root_uavs[..])
+        && let Some(e) = cs.mesh_emulation.as_mut()
+    {
+        e.vs_dxil = vs.dxil;
+        e.vs_mesh = true;
+        return Ok(cs);
     }
+    once()
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -417,6 +445,9 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// The view shift [`Self::raw_twin`] read for the twin index it gave last
+    /// (`super::shader::VIEW_SHIFTS`), taken by the handle made of it.
+    twin_shift: Option<V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -436,6 +467,8 @@ struct Lower<'a> {
     emulate_wave32_on_64: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh as vertex shader: the group id its slot holds.
+    vs_group: Option<V>,
     /// Mesh limits (`max_vertices`, `max_primitives`, `topology`), present for both
     /// native (`s.mesh`) and software-emulated (`mesh_emu`) mesh shaders.
     mesh_info: Option<super::shader::Mesh>,
@@ -2346,7 +2379,7 @@ pub fn emulate_mesh() -> bool {
     if let Some(on) = TEST_EMULATE_MESH.get() {
         return on;
     }
-    EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed)
+    EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed) && !MESH_VS.get()
 }
 
 pub fn barycentrics_supported() -> bool {
@@ -2374,6 +2407,31 @@ thread_local! {
     static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_mesh_wave32`].
     static MESH_FORCE_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Mesh as vertex shader ([`mesh_vs_on`]): lowering the mesh program as the vertex shader.
+    static MESH_VS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Mesh as vertex shader: lowering its compute pass, which writes indices and group ids only.
+    static MESH_IDX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_MESH_VS=0` turns off mesh as vertex shader (meshemu's scheme, after
+/// pascal-gtx10): an emulated mesh program whose threads never meet (no LDS,
+/// barrier, cross-lane op or store) runs as the vertex shader of its indexed
+/// draw, and its compute pass writes only indices and each slot's group id.
+pub fn mesh_vs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_VS").is_none_or(|v| v != "0"))
+}
+
+/// Runs `f` with `flag` set, put back even if `f` panics.
+fn with_flag<T>(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(flag, flag.replace(true));
+    f()
 }
 
 /// Runs `f` forcing emulated `wave64` mesh shaders on `WaveLaneCountMax == 32` hosts
@@ -3546,6 +3604,7 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         let mut mesh_info = None;
         let mut mesh_emu = None;
+        let mut vs_ids: Option<(V, V)> = None;
         if let StageIo::Ms(ms) = &x.native.io {
             let mesh = super::shader::Mesh {
                 max_vertices: ms.max_vertices,
@@ -3567,7 +3626,10 @@ impl<'a> Lower<'a> {
                 };
                 let prim_dwords = vectors(&x.prims) * 4;
                 let indexed = emu_indexed_on() && prim_dwords == 0 && ms.max_vertices <= 512;
-                let (vert_slots, vertex_dwords) = if indexed && emu_pack_on() {
+                // Mesh as vertex shader: a slot holds its group's id, no vertices.
+                let (vert_slots, vertex_dwords) = if MESH_IDX.get() {
+                    (Vec::new(), 0)
+                } else if indexed && emu_pack_on() {
                     let hmap = half_outputs(&x.native.io, &x.outputs);
                     build_vert_slots(&x.native.io, &x.outputs, &x.io.exports, &hmap)
                 } else {
@@ -3579,7 +3641,7 @@ impl<'a> Lower<'a> {
                     4 * ms.max_primitives
                 };
                 let prims_offset = verts_offset + 4 * ms.max_vertices * vertex_dwords;
-                let group_stride_bytes = prims_offset + 4 * ms.max_primitives * prim_dwords;
+                let group_stride_bytes = if MESH_IDX.get() { 4 } else { prims_offset + 4 * ms.max_primitives * prim_dwords };
                 let out_uav = s.mesh_emu_uav_handle(0);
                 let meta_uav = s.mesh_emu_uav_handle(1);
                 let cbv = s.mesh_emu_cbv_handle();
@@ -3618,6 +3680,21 @@ impl<'a> Lower<'a> {
                     vert_first: z,
                 });
                 s.outputs.clear();
+            } else if MESH_VS.get() {
+                // The vertex shader of the indexed draw: vertex `slot << shift | thread`,
+                // the slot's group id where the compute pass left it.
+                s.inputs = vec![SigElement { name: "SV_VertexID".into(), index: 0, kind: 1, comp: 5, interp: 0, row: Some(0), col: 0, cols: 1, usage: 1, half: false }];
+                let (e, i32t, iu, z, c0) = (s.entry, s.t.i32, s.m.undef(s.t.i32), s.m.i32(0), s.m.i8(0));
+                let vid = s.op(e, "loadInput.i32", Attr::ReadNone, i32t, 4, &[z, z, c0, iu]);
+                let shift = ms.max_vertices.max(1).next_power_of_two().trailing_zeros();
+                let (sh, msk, k2, four, mask1) = (s.m.i32(shift), s.m.i32((1 << shift) - 1), s.m.i32(2), s.m.i32(4), s.m.i8(1));
+                let slot = s.m.bin(e, Bin::LShr, vid, sh);
+                let thread = s.m.bin(e, Bin::And, vid, msk);
+                let at = s.m.bin(e, Bin::Shl, slot, k2);
+                let srv = s.mesh_emu_srv_handle();
+                let r = s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, at, iu, mask1, four]);
+                let f = s.m.extract(e, r, 0);
+                vs_ids = Some((thread, s.m.cast(e, Cast::Bitcast, f, i32t)));
             } else {
                 s.threads = Some([ms.threads, 1, 1]);
                 s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -3736,6 +3813,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             strides: HashMap::new(),
+            twin_shift: None,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -3766,7 +3844,8 @@ impl<'a> Lower<'a> {
             partial_active: None,
             wave_base: None,
             group_sync_slot,
-            flat: None,
+            flat: vs_ids.map(|v| v.0),
+            vs_group: vs_ids.map(|v| v.1),
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -4610,7 +4689,19 @@ impl<'a> Lower<'a> {
         if let Some(what) = self.meet_refuse {
             return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
         }
+        if self.vs_group.is_some() && self.s.meets {
+            return Err(unsupported(0, "mesh as vertex shader: its threads meet or write memory"));
+        }
         let mesh_emulation = match (self.mesh_emu.take(), self.mesh_info) {
+            // Mesh as vertex shader: the caller puts the vertex shader in.
+            (Some(emu), Some(mesh)) if MESH_IDX.get() => Some(super::MeshEmulation {
+                vs_dxil: Vec::new(),
+                max_vertices: mesh.max_vertices,
+                max_primitives: mesh.max_primitives,
+                group_stride_bytes: emu.group_stride_bytes,
+                indexed: emu.indexed,
+                vs_mesh: true,
+            }),
             (Some(emu), Some(mesh)) => Some(Self::build_passthrough_vs(emu, mesh)),
             _ => None,
         };
@@ -4796,6 +4887,20 @@ impl<'a> Lower<'a> {
 
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
+        // Mesh as vertex shader: group and thread from the vertex index (one dimension).
+        if let (Some(g), Some(t), StageIo::Ms(ms)) = (self.vs_group, self.flat, &self.x.native.io) {
+            let e = self.s.entry;
+            return Val::I32(match (opcode, c) {
+                (94, 0) => g,
+                (95, 0) => t,
+                (93, 0) => {
+                    let n = self.s.m.i32(ms.threads);
+                    let first = self.s.m.bin(e, Bin::Mul, g, n);
+                    self.s.m.bin(e, Bin::Add, first, t)
+                }
+                _ => self.s.m.i32(0),
+            });
+        }
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
             self.s
@@ -7460,6 +7565,10 @@ impl<'a> Lower<'a> {
     // the host the unused vertex and primitive slots. Pass the program's own
     // counts if that shows in frame time.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
+        // Mesh as vertex shader: no counts and no primitives (the compute pass has them).
+        if self.vs_group.is_some() {
+            return Ok(());
+        }
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
@@ -7705,6 +7814,16 @@ impl<'a> Lower<'a> {
         }
         if let Some(pg) = prologue_guard {
             self.end_guarded(pg, &[]);
+        }
+        // Mesh as vertex shader: the slot's group id, for its vertex shader.
+        if MESH_IDX.get() {
+            let c = self.cur;
+            let t0 = self.s.m.cmp(c, pred::EQ, flat, z);
+            let keep = self.s.m.bin(c, Bin::And, t0, in_bounds);
+            let at = self.begin_guarded(Some(keep));
+            let mask1 = self.s.m.i8(1);
+            self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140, &[out_uav, group_base, iu, gid, iu, iu, iu, mask1, four]);
+            self.end_guarded(at, &[]);
         }
         Ok(())
     }
@@ -9781,6 +9900,18 @@ impl<'a> Lower<'a> {
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let n = field(self, 0);
+                // A twin that begins early (`super::shader::VIEW_SHIFTS`) has
+                // its shift more bytes than the console's view: not counted
+                // (larp-rx580 likewise), or loops over the count read past it.
+                let n = match self.s.view_shifts.get(&h).copied() {
+                    Some(shift) => {
+                        let less = self.s.m.bin(c, Bin::Sub, n, shift);
+                        let short = self.s.m.cmp(c, pred::IULT, n, shift);
+                        let zero = self.s.m.i32(0);
+                        self.s.m.select(c, short, zero, less)
+                    }
+                    None => n,
+                };
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -10458,6 +10589,7 @@ impl<'a> Lower<'a> {
                 let h = self
                     .s
                     .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                self.note_twin_shift(h, bounded);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -10505,7 +10637,9 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8, guard_title)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.note_twin_shift(h, bounded);
+                Ok(h)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -10524,7 +10658,9 @@ impl<'a> Lower<'a> {
                 let clear = self.handle_index(b, fb, sampler, guard_title)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.note_twin_shift(h, bounded);
+                Ok(h)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -10532,8 +10668,21 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler, guard_title)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded);
+                self.note_twin_shift(h, bounded);
+                Ok(h)
             }
+        }
+    }
+
+    /// Hands the shift [`Self::raw_twin`] read for a twin's index to the
+    /// handle made of it (`Shader::view_shifts`): raw accesses through it
+    /// add the shift.
+    fn note_twin_shift(&mut self, h: V, twin: bool) {
+        if let Some(shift) = self.twin_shift.take()
+            && twin
+        {
+            self.s.view_shifts.insert(h, shift);
         }
     }
 
@@ -10574,6 +10723,38 @@ impl<'a> Lower<'a> {
         // (As `dx.op.binary` UMin, see `heap_handle`.)
         let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         self.s.m.tag(index, Tag::Clamp);
+        // The bytes the host's twin of this slot begins early by
+        // (`super::shader::VIEW_SHIFTS`), for the handle made of it.
+        self.twin_shift = None;
+        if super::shader::twin_shift_on() {
+            use super::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, VIEW_SHIFTS};
+            let slot = if super::shader::raw_views() > SLOT_STRIDES_COUNT {
+                let top = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+                let v = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, top]);
+                self.s.m.tag(v, Tag::Clamp);
+                v
+            } else {
+                index
+            };
+            let two = self.s.m.i32(2);
+            let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+            let base = self.s.m.i32(VIEW_SHIFTS);
+            let byte = self.s.m.bin(c, Bin::Add, byte, base);
+            let h = self.s.root_srv_handle(SLOT_STRIDES);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            let f = self.s.m.extract(c, r, 0);
+            self.twin_shift = Some(self.as_int(f));
+        }
         (self.s.m.bin(c, Bin::Or, index, first), true)
     }
 
@@ -12095,11 +12276,14 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readfirstlane_b32"
-                if inst
-                    .writes
-                    .first()
-                    .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
+                if self.vs_group.is_some()
+                    || inst
+                        .writes
+                        .first()
+                        .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
             {
+                // Mesh as vertex shader: lanes are other groups' vertices; the console
+                // compiler reads a lane of values it holds uniform (meshemu's wave reads).
                 // A waterfall loop's read of a descriptor dword: the lane's own.
                 let a = s(self, 0)?;
                 int(self, a)
@@ -15581,8 +15765,12 @@ impl<'a> Lower<'a> {
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
+        // Mesh as vertex shader: its compute pass exports the primitives, its vertex shader the vertices.
         if mesh && e.target == Target::Primitive {
-            return self.emit_indices(e, guard);
+            return if self.vs_group.is_some() { Ok(()) } else { self.emit_indices(e, guard) };
+        }
+        if mesh && MESH_IDX.get() {
+            return Ok(());
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
@@ -15755,7 +15943,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (name, opcode) = match (mesh, primitive) {
+        let (name, opcode) = match (mesh && self.vs_group.is_none(), primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
@@ -16089,7 +16277,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
+            if mesh && self.vs_group.is_none() {
                 args.push(self.mesh_thread());
             }
             let void = self.s.t.void;
@@ -16737,6 +16925,7 @@ impl<'a> Lower<'a> {
                 max_primitives: mesh.max_primitives,
                 group_stride_bytes: emu.group_stride_bytes,
                 indexed: true,
+                vs_mesh: false,
             };
         }
         // Flat draw arguments (`VICTORY_EMU_INDEXED=1`): one instance of
@@ -16919,6 +17108,7 @@ impl<'a> Lower<'a> {
             max_primitives: mesh.max_primitives,
             group_stride_bytes: emu.group_stride_bytes,
             indexed: false,
+            vs_mesh: false,
         }
     }
 

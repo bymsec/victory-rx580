@@ -835,8 +835,8 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
     }
     match &s.mesh_emulation {
         Some(emu) => {
-            // 2: an indexed emulation (`VICTORY_EMU_INDEXED`), else 1 as before.
-            word(&mut out, if emu.indexed { 2 } else { 1 });
+            // 3: mesh as vertex shader, 2: an indexed emulation (`VICTORY_EMU_INDEXED`), else 1 as before.
+            word(&mut out, if emu.vs_mesh { 3 } else if emu.indexed { 2 } else { 1 });
             word(&mut out, emu.vs_dxil.len() as u32);
             out.extend(&emu.vs_dxil);
             word(&mut out, emu.max_vertices);
@@ -917,12 +917,13 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     }
     let mesh_emulation = match r.word()? {
         0 => None,
-        tag @ (1 | 2) => Some(MeshEmulation {
+        tag @ 1..=3 => Some(MeshEmulation {
             vs_dxil: r.list()?,
             max_vertices: r.word()?,
             max_primitives: r.word()?,
             group_stride_bytes: r.word()?,
-            indexed: tag == 2,
+            indexed: tag >= 2,
+            vs_mesh: tag == 3,
         }),
         _ => return None,
     };
@@ -1042,6 +1043,7 @@ mod tests {
             max_primitives: 84,
             group_stride_bytes: 4096,
             indexed: false,
+            vs_mesh: false,
         });
         let emu_bytes = encode(&emu_shader, "made by");
         assert_eq!(decode(&emu_bytes), Some((emu_shader.clone(), b"made by".to_vec())));

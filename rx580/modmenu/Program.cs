@@ -321,14 +321,14 @@ class Menu : Form
         G(x9, "rt", "RT resolve", "Last step of ray-traced light. Off: no fps gain", true);
         // Defaults (12-04): launcher quality patches (SimoQualityPatches): lod 0.1, small 3.5, vehicle 1.5;
         // game step 67 = the title's own; WORLD x1 = the title's own; live values: engine defaults.
-        V(m, "lod", "Object detail distance", "How far trees, props and small details are drawn. HIGHER = more detail, slower", 0xa15e200, 0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f);
-        Patched(0x224360b, 0x224360f, "8905EBABF107"); // mov eax, imm ; mov [lod], eax
+        // 12-08: the engine writes these three (live lines @lod_scale / @small_cull / @veh_cut, victory-gpu
+        // title_tune.rs: value + the launcher patch's constant). The menu's own memory writes never stuck
+        // (the value still read 3.5 after the menu set small object culling).
+        all.Add(new Item { Page = m, Key = "lod", Live = "lod_scale", Name = "Object detail distance", Note = "How far trees, props and small details are drawn. HIGHER = more detail, slower", Steps = [0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f] });
         Def("1"); // v0.3.3 (12-07): launcher patch writes 1.0 now (was 0.1)
-        V(m, "small", "Small object culling", "Hides small objects far away. HIGHER = more hidden, faster", 0x684984c, 0.5f, 1f, 1.5f, 2f, 2.5f, 3.5f, 5f, 7f);
-        Patched(0x2243657, 0x2243651, "C705F1616004"); // mov dword [small], imm
+        all.Add(new Item { Page = m, Key = "small", Live = "small_cull", Name = "Small object culling", Note = "Hides small objects far away. HIGHER = more hidden, faster", Steps = [0.5f, 1f, 1.5f, 2f, 2.5f, 3.5f, 5f, 7f] });
         Def("3.5");
-        V(m, "veh", "Vehicle detail cut", "Simpler car models far away. HIGHER = simpler cars, faster", 0x8fe0850, 0f, 0.5f, 1f, 1.5f, 2f, 3f);
-        Patched(0x2243726, 0x2243720, "C70526D1D906"); // mov dword [veh], imm
+        all.Add(new Item { Page = m, Key = "veh", Live = "veh_cut", Name = "Vehicle detail cut", Note = "Simpler car models far away. HIGHER = simpler cars, faster", Steps = [0f, 0.5f, 1f, 1.5f, 2f, 3f] });
         Def("1.5");
         // 12-05: tree and imposter quality (game settings +0x178 / +0x180; the launcher forced both to low).
         // Tree setters 0x5eb7870 / 0x5ebb990 and imposter setter 0x5eb78d0 write these per level (tables read
@@ -371,7 +371,7 @@ class Menu : Form
         L(i, "ambient", "Ambient light", "Light in shadows. HIGHER = brighter shadows", 0.3f, 0.6f, 0.8f, 1f, 1.3f, 1.6f, 2f, 3f);
         Def("1");
         L(i, "texmax", "Texture size limit", "Largest texture size. 1 = no limit. LOWER = blurrier, uses less video memory", 1f, 256f, 512f, 1024f, 2048f, 4096f);
-        Def("1 (4 GB: 512)");
+        Def("1 (4 GB: 256)");
         L(i, "shade", "Crease shading", "Darkens folds and corners for depth. 0 = off", 0f, 0.3f, 0.6f, 1f);
         Def("1");
         // 12-02 (v0.2.8): live settings of the new exe (@sharpen, @fpscap, @pipewait).

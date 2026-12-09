@@ -190,6 +190,16 @@ pub(crate) fn banned() -> HashMap<String, u32> {
     if !on() {
         return out;
     }
+    // Known before any hang of the player's own (`VICTORY_HANG_GUARD_KNOWN=0`:
+    // not): mesh ea3c4866d511f59b (MS_VS_TransformD, emulated mesh) hangs the
+    // card on the highway and the big bridge (12-04 run 183737 by the card's
+    // breadcrumbs, again 12-08 victory_simo_101512 at the bridge once the file
+    // had been moved aside; also nilly's run 25). Left out: the highway passed
+    // (run 184433) and the user saw nothing missing. Every player hit it once
+    // before the file named it.
+    if std::env::var_os("VICTORY_HANG_GUARD_KNOWN").is_none_or(|v| v != "0") {
+        out.insert(String::from("ea3c4866d511f59b"), 0);
+    }
     let Some(path) = file() else { return out };
     let Ok(text) = std::fs::read_to_string(&path) else { return out };
     let mut named: HashMap<String, (String, u32)> = HashMap::new();

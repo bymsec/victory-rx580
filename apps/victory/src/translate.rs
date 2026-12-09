@@ -265,6 +265,10 @@ pub fn run(
     {
         victory_shader::emit::set_host_max_wave(lanes);
     }
+    // `VICTORY_EMULATE_MESH=1`: as for a card without mesh shaders (RX 580), without making pipelines.
+    if std::env::var_os("VICTORY_EMULATE_MESH").is_some_and(|v| v == "1") {
+        victory_shader::emit::set_emulate_mesh(true);
+    }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
     victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").map_or_else(
         || host_caps.is_some_and(|(_, rdna)| rdna),
@@ -584,7 +588,17 @@ fn translate(
 }
 
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+    // Diagnostics: `VICTORY_TRANSLATE_STAGE=ms` translates mesh programs alone
+    // (with `--list` + `VICTORY_EMIT_DUMP`, a dump of every mesh shader for the
+    // mesh-as-vertex-shader census).
+    static MS_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ms_only = *MS_ONLY.get_or_init(|| {
+        std::env::var("VICTORY_TRANSLATE_STAGE").is_ok_and(|v| v.eq_ignore_ascii_case("ms"))
+    });
     for p in programs {
+        if ms_only && p.stage != HwStage::Ms {
+            continue;
+        }
         t.programs += 1;
         match victory_shader::spill::build(&p) {
             Ok(program) => {
@@ -800,7 +814,20 @@ fn check(
                     let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
                 }
             }
-            t.fail(format!("validator: {first}"), label);
+            t.fail(format!("validator: {first}"), &label);
+        }
+    }
+    // Mesh as vertex shader: its vertex shader too.
+    if let Some(e) = shader.mesh_emulation.as_mut().filter(|e| e.vs_mesh) {
+        match v.validate(&mut e.vs_dxil) {
+            Ok(()) => t.lines.push(format!("{}  mesh VS validated", label())),
+            Err(text) => {
+                let first = text.lines().find(|l| l.contains("error")).unwrap_or("").to_owned();
+                if let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") {
+                    let _ = std::fs::write(format!("{dir}/meshvs_fail_{}.dxil", t.lines.len()), &e.vs_dxil);
+                }
+                t.fail(format!("validator (mesh VS): {first}"), label);
+            }
         }
     }
 }

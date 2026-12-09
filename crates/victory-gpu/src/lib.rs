@@ -121,6 +121,8 @@ mod tdr;
 #[cfg(windows)]
 mod hang_guard;
 #[cfg(windows)]
+pub mod title_tune;
+#[cfg(windows)]
 mod texture;
 pub mod timeline;
 #[cfg(windows)]

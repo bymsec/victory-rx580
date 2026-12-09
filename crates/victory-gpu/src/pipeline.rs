@@ -596,6 +596,8 @@ fn skips_read() -> u32 {
             all.extend(parse_skip_hashes(text));
             crate::ambient::read_live(text);
             crate::resource::read_live_max(text);
+            #[cfg(windows)]
+            crate::title_tune::read_live(text);
             crate::read_live_audio(text);
             crate::igpu_fg::read_live(text);
             crate::frame::cap::read_live(text);

@@ -140,7 +140,8 @@ pub use shader::{
     SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
     SLOT_WAVE_SCRATCH, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_GROUPS_X, USER_GROUPS_Y,
     USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES,
-    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, WAVE_SCRATCH_BYTES, constants_raw,
+    VIEW_INTEGER, VIEW_SHIFTS, VIEW_SIGNED, VIEW_STRIDE_BITS, WAVE_SCRATCH_BYTES, constants_raw,
+    twin_shift_on,
     nvidia_title_guard, raw_views, set_nvidia_title_limit, set_raw_views, set_view_heap_limit,
     view_heap_limit,
 };
@@ -151,21 +152,19 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
-/// With the `diagnostics` feature, `VICTORY_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
+/// `VICTORY_SHADER_LOOP_LIMIT` (decimal or `0x` hex, at least 1; release
+/// builds too since 12-08) sets it instead, for every stage (unset: the
+/// per-stage cut in `lower.rs` `count_iteration`, pixel 128 / vertex+mesh 256 /
+/// compute 4,096 iterations). 12-08 lead: culling compute walking a long
+/// near-to-far list stops at the cut (shadows only ~2 m around the camera,
+/// trees vanishing); CNF-Larp has no limit on counted loops. A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
 /// such loops are what makes a frame slow. The value is part of the
 /// translation, so the shader cache must key on it (`victory-gpu`'s does).
 pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
-        } else {
-            lower::LOOP_LIMIT
-        }
-    })
+    *LIMIT.get_or_init(|| parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref()))
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
@@ -305,6 +304,9 @@ pub fn mesh_emu_tag() -> Option<&'static [u8]> {
         }
         if emu_pack_on() {
             t.extend_from_slice(b"VICTORY_EMU_PACK=1;");
+        }
+        if lower::mesh_vs_on() {
+            t.extend_from_slice(b"VICTORY_MESH_VS=1;");
         }
         (!t.is_empty()).then_some(t)
     })
@@ -499,6 +501,10 @@ pub struct MeshEmulation {
     /// data in the slot (`capacity * group_stride_bytes`), and `vs_dxil` is
     /// drawn indexed (its vertex index: `group * max_vertices + vertex`).
     pub indexed: bool,
+    /// Mesh as vertex shader (`lower::mesh_vs_on`): `vs_dxil` is the mesh
+    /// program itself, binding what the compute pass binds; a slot holds its
+    /// group's id (`group_stride_bytes` 4), no vertices.
+    pub vs_mesh: bool,
 }
 
 /// Read-only diagnostics census metadata for an emulated mesh shader
@@ -4664,6 +4670,7 @@ mod barycentric_tests {
             max_primitives: 64,
             group_stride_bytes: 4 * 64 + 4 * 64 * 8,
             indexed: false,
+            vs_mesh: false,
         };
         let mut custom_vs = super::mesh_emu_vs_for_ps(&ms_bytes, &emu, &ps.dxil)
             .expect("mesh_emu_vs_for_ps")

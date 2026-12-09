@@ -146,6 +146,12 @@ fn vram_census() {
         crate::resource::room(mem),
         crate::resource::dedicated_room(mem),
     );
+    // Once a minute (the census comes every five seconds): what the card's
+    // written textures are, for 4 GB testers' logs.
+    static CENSUS_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if CENSUS_N.fetch_add(1, Relaxed) % 12 == 0 {
+        tracing::info!("VRAM census of the card's written textures: {}", crate::resource::written_shapes_line());
+    }
     if crate::ledger::on() {
         crate::ledger::log(used);
     }

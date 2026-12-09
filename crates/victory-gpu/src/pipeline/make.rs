@@ -1017,6 +1017,9 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Whether the last [`Queue::pop`] took a pipeline a draw waits for (a
+    /// screen pass or a requested one), not background work.
+    last_urgent: bool,
 }
 
 impl Queue {
@@ -1026,6 +1029,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            last_urgent: false,
             requested: VecDeque::new(),
         }
     }
@@ -1060,8 +1064,10 @@ impl Queue {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
+        self.last_urgent = p.is_some();
         if p.is_none() && !screens_only {
             p = self.requested.pop_front();
+            self.last_urgent = p.is_some();
             if p.is_none() && allow_bg {
                 p = unclaimed(&mut self.early);
                 if p.is_none() && self.slow_now < slow_limit {
@@ -1113,14 +1119,45 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+/// Whether the boot progress screen lets go once only pipelines known to be
+/// slow are left (`VICTORY_BOOT_SKIP_SLOW=0`: it waits for every one, as
+/// before).
+///
+/// 12-09 (RX 580, i5-9600K): of 4,907 boot pipelines the first ~2,900 came
+/// in about a minute; the ~2,000 left were all on the slow list (2,610
+/// entries, median 2.8 s each, the AMD driver compiling them again although
+/// the library loaded them) and took 10-12 more minutes at ~20 a minute,
+/// with the CPU at 56-60 % and the title idle: every launch. They go on in
+/// the background (one at a time, lowest priority), and a draw that needs
+/// one asks for it first ([`next`]: requested work runs at normal priority).
+fn boot_skip_slow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BOOT_SKIP_SLOW").is_none_or(|v| v != "0"))
+}
+
+/// The next pipeline to make and whether a draw waits for it (a screen
+/// pass or a requested one, made at the wait priority even in play).
+fn next(screens_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let waiting_boot = super::prep::state() == super::prep::PrepState::Waiting;
+        if waiting_boot
+            && !screens_only
+            && boot_skip_slow()
+            && !queue.slow.is_empty()
+            && queue.screen.is_empty()
+            && queue.requested.is_empty()
+            && queue.early.iter().all(|p| p.queue_state.load(Ordering::Relaxed) != EARLY)
+            && super::prep::controller().snapshot().listing_done
+            && super::prep::controller().release_for_slow(queue.slow.len())
+        {
+            AVAILABLE.notify_all();
+            continue;
+        }
         let allow_bg = super::prep::controller().workers_may_take_background();
         let limit = if waiting_boot { usize::MAX } else { slow_limit() };
         if let Some(p) = queue.pop(screens_only, limit, allow_bg) {
-            return p;
+            return (p, queue.last_urgent);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1165,6 +1202,27 @@ fn workers() -> bool {
     })
 }
 
+/// Whether a non-screen worker making a pipeline a draw waits for runs at
+/// [`wait_priority`] (`VICTORY_URGENT_BOOST=0`: lowest, as before).
+fn urgent_boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_URGENT_BOOST").is_none_or(|v| v != "0"))
+}
+
+/// The priority of the non-screen workers while the progress screen holds
+/// input (`VICTORY_PIPELINE_WAIT_PRIORITY`: -1, 0 default, 1).
+fn wait_priority() -> windows::Win32::System::Threading::THREAD_PRIORITY {
+    use windows::Win32::System::Threading::*;
+    static P: OnceLock<i32> = OnceLock::new();
+    match *P.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_WAIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0).clamp(-1, 1)
+    }) {
+        -1 => THREAD_PRIORITY_BELOW_NORMAL,
+        1 => THREAD_PRIORITY_ABOVE_NORMAL,
+        _ => THREAD_PRIORITY_NORMAL,
+    }
+}
+
 /// Starts one worker: one for passes over the screen alone, or one of the
 /// others.
 fn spawn_worker(screens_only: bool) -> bool {
@@ -1185,18 +1243,32 @@ fn spawn_worker(screens_only: bool) -> bool {
             }
             let mut boosted = false;
             loop {
-                let p = next(screens_only);
+                let (p, urgent) = next(screens_only);
                 // While explicitly waiting on the boot/resume progress screen, boost
-                // non-screen workers to BELOW_NORMAL so precompile finishes ASAP; drop
-                // back to LOWEST once gameplay is running or skipped to background.
+                // non-screen workers so precompile finishes ASAP; drop back to LOWEST
+                // once gameplay is running or skipped to background.
+                //
+                // 12-09: the boost was BELOW_NORMAL. Once the title runs (a 6c/6t
+                // i5-9600K at 100 %), that is below every title thread: after
+                // "Finish preparing pipelines now" translations fell from 2,617 a
+                // minute (boot, title idle) to 10-100 a minute, and a resumed wait
+                // took 30+ minutes. Now NORMAL, level with the title's own threads
+                // (`VICTORY_PIPELINE_WAIT_PRIORITY`: -1 below normal as before,
+                // 0 normal, 1 above normal). Input is held then, nobody plays.
+                //
+                // Also for a pipeline a draw waits for (`urgent`): at LOWEST on a
+                // 6c/6t CPU at 100 % it got no core, every draw that needed it
+                // waited its budget, and "Skip and play" ran at 0.2 fps
+                // (`VICTORY_URGENT_BOOST=0`: lowest, as before).
                 if lowest {
-                    let want_boost = super::prep::state() == super::prep::PrepState::Waiting;
+                    let want_boost = super::prep::state() == super::prep::PrepState::Waiting
+                        || (urgent && urgent_boost());
                     if want_boost != boosted {
                         boosted = want_boost;
                         unsafe {
                             use windows::Win32::System::Threading::*;
                             let priority = if boosted {
-                                THREAD_PRIORITY_BELOW_NORMAL
+                                wait_priority()
                             } else {
                                 THREAD_PRIORITY_LOWEST
                             };

@@ -192,10 +192,15 @@ pub(crate) enum LiveFlag {
     // drawing the UI overlay directly onto the scene (`VICTORY_UI_PLANE_FALLBACK`,
     // default ON).
     UiPlaneFallback = 78,
+    // 12-09: unaligned raw twins kept on the 16 bytes below with their shift
+    // in the table (`descriptor::host`, `victory_shader::emit::VIEW_SHIFTS`);
+    // `@twin_shift=0` nulls them again as before, live (the translation still
+    // adds the table's shift, which is then 0 for them).
+    TwinShift = 79,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 79;
+const LIVE_COUNT: usize = 80;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -278,6 +283,7 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("floor_gloss_fix", LiveFlag::FloorGlossFix),
     ("ambient_safe", LiveFlag::AmbientSafe),
     ("ui_plane_fallback", LiveFlag::UiPlaneFallback),
+    ("twin_shift", LiveFlag::TwinShift),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.

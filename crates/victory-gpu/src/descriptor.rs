@@ -893,13 +893,25 @@ pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
     host::view_cache_line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let shifted = host::TWINS_SHIFTED.swap(0, std::sync::atomic::Ordering::Relaxed);
     if twins > 0 {
         tracing::info!(
-            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
+            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null, {:.1} shifted)",
             twins as f64 / frames,
             moved as f64 / frames,
-            lost as f64 / frames
+            lost as f64 / frames,
+            shifted as f64 / frames
         );
+        let why = [0, 1, 2, 3].map(|i| host::TWIN_NULL_WHY[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+        if lost > 0 {
+            tracing::info!(
+                "null twins by why per frame: srv not moved {:.1}, srv move refused {:.1}, uav not moved {:.1}, uav move refused {:.1}",
+                why[0],
+                why[1],
+                why[2],
+                why[3]
+            );
+        }
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);

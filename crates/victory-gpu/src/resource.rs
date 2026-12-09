@@ -3065,6 +3065,113 @@ pub(crate) fn census() -> [u64; 10] {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Host textures the card writes (render targets, depth, unordered access),
+/// by shape (width, height, depth or array size, levels, format, flags):
+/// how many are alive and their bytes. What the census calls "targets and
+/// twins" is ~0.8-1.2 GB whatever the render size (JACK 1280x720 at 0.5:
+/// 957 MB; our 1920x1080 at 0.67: 1,217 MB); on a 4 GB card that is a third
+/// of the budget, and this says which of them hold it ([`written_shapes_line`]).
+#[cfg(windows)]
+type Shape = (u64, u32, u16, u16, i32, u32);
+
+#[cfg(windows)]
+static WRITTEN_SHAPES: std::sync::Mutex<Option<std::collections::HashMap<Shape, (u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
+/// Flags of a texture the card writes.
+#[cfg(windows)]
+const WRITTEN_FLAGS: u32 = 0x1 | 0x2 | 0x4; // render target, depth stencil, unordered access
+
+#[cfg(windows)]
+fn written_shape(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, flags: u32, bytes: u64, add: bool) {
+    if flags & WRITTEN_FLAGS == 0 {
+        return;
+    }
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let shape = (d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, flags);
+    let mut map = WRITTEN_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if add {
+        let e = map.entry(shape).or_default();
+        e.0 += 1;
+        e.1 += bytes;
+    } else if let Some(e) = map.get_mut(&shape) {
+        e.0 = e.0.saturating_sub(1);
+        e.1 = e.1.saturating_sub(bytes);
+        if e.0 == 0 {
+            map.remove(&shape);
+        }
+    }
+}
+
+/// One line of what the card's written textures are: their sums by kind,
+/// then the twelve shapes holding the most bytes ("w x h x depth/array,
+/// levels, format, kind: count, MB").
+#[cfg(windows)]
+pub(crate) fn written_shapes_line() -> String {
+    let map = WRITTEN_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_ref() else {
+        return String::from("none");
+    };
+    let kind = |flags: u32| {
+        if flags & 0x2 != 0 {
+            "depth"
+        } else if flags & 0x1 != 0 {
+            "target"
+        } else {
+            "unordered"
+        }
+    };
+    let mut sums = [(0u64, 0u64); 3];
+    for (shape, (n, b)) in map {
+        let i = match kind(shape.5) {
+            "depth" => 0,
+            "target" => 1,
+            _ => 2,
+        };
+        sums[i].0 += n;
+        sums[i].1 += b;
+    }
+    let mut top: Vec<(&Shape, &(u64, u64))> = map.iter().collect();
+    top.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
+    let mut out = format!(
+        "depth {} {} MB, render targets {} {} MB, unordered only {} {} MB; largest:",
+        sums[0].0,
+        sums[0].1 >> 20,
+        sums[1].0,
+        sums[1].1 >> 20,
+        sums[2].0,
+        sums[2].1 >> 20
+    );
+    let name = |shape: &Shape| format!("{}x{}x{} l{} f{} {}", shape.0, shape.1, shape.2, shape.3, shape.4, kind(shape.5));
+    for (shape, (n, b)) in top.into_iter().take(12) {
+        out.push_str(&format!(" {}: {} {:.1} MB;", name(shape), n, *b as f64 / 1048576.0));
+    }
+    // What grew since the last line (12-08: depth 27 -> 86 and unordered
+    // 344 -> 413 in three minutes at the same place): the eight shapes with
+    // the most more alive.
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<Shape, (u64, u64)>>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(before) = last.as_ref() {
+        let mut grown: Vec<(&Shape, i64, i64)> = map
+            .iter()
+            .map(|(s, (n, b))| {
+                let (n0, b0) = before.get(s).copied().unwrap_or_default();
+                (s, *n as i64 - n0 as i64, *b as i64 - b0 as i64)
+            })
+            .filter(|g| g.1 > 0)
+            .collect();
+        grown.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        out.push_str(" grew since the last line:");
+        for (shape, n, b) in grown.into_iter().take(8) {
+            out.push_str(&format!(" {}: +{} +{:.1} MB;", name(shape), n, b as f64 / 1048576.0));
+        }
+    }
+    *last = Some(map.clone());
+    out
+}
+
 /// The bytes the host allocates for `texture`.
 #[cfg(windows)]
 fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u64 {
@@ -3125,6 +3232,7 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        written_shape(&texture, flags, bytes, true);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -3182,6 +3290,7 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        written_shape(&self.texture, self.flags, self.bytes, false);
         if self.drop_saved > 0 {
             DROPPED_MIP_SAVED.fetch_sub(self.drop_saved, Relaxed);
         }

@@ -959,6 +959,17 @@ impl HostPipeline {
             let mut gfx_samplers = Vec::new();
             let mut gfx_stages = Vec::new();
             let mut custom_vs_dxil: Option<Vec<u8>> = None;
+            // Mesh as vertex shader: it binds the mesh program's views, as the compute pass does.
+            if emu.vs_mesh {
+                gfx_stages.push(add_stage_bindings(
+                    ms,
+                    D3D12_SHADER_VISIBILITY_VERTEX,
+                    aniso_point_mip_supported,
+                    &mut gfx_params,
+                    &mut gfx_ranges,
+                    &mut gfx_samplers,
+                )?);
+            }
             let ps_code = if let Some(ps) = find("pixel") {
                 gfx_stages.push(add_stage_bindings(
                     ps,
@@ -1055,7 +1066,7 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, indexed = emu.indexed, "host emulated mesh pipeline");
+            tracing::info!(?shaders, indexed = emu.indexed, vs_mesh = emu.vs_mesh, "host emulated mesh pipeline");
             {
                 // How many emulated mesh pipelines draw indexed (`VICTORY_EMU_INDEXED`)
                 // and how many keep the corner path (per-primitive outputs).

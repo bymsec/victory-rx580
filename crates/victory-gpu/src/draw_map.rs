@@ -680,6 +680,9 @@ fn write_report(path: &PathBuf, start_frame: u64, end_frame: u64, cap: Capture) 
             .then_with(|| b.1.tris.cmp(&a.1.tris))
     });
     let unique = rows.len();
+    // `VICTORY_DRAW_MAP_ROWS=<n>` (default: every group; was 40): 12-08, two
+    // captures (tree there / tree gone) are compared group by group.
+    let shown = std::env::var("VICTORY_DRAW_MAP_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(usize::MAX);
     let mut text = String::with_capacity(8192);
     let _ = writeln!(
         text,
@@ -692,7 +695,7 @@ fn write_report(path: &PathBuf, start_frame: u64, end_frame: u64, cap: Capture) 
         cap.total_dispatches,
         cap.total_indirect_calls,
         unique,
-        unique.min(40),
+        unique.min(shown),
     );
     let _ = writeln!(
         text,
@@ -702,7 +705,7 @@ fn write_report(path: &PathBuf, start_frame: u64, end_frame: u64, cap: Capture) 
         text,
         "-----+-------+------------+-------------+--------------+---------+----------------+-------+----+------------+------------------+-----+--------+----"
     );
-    for (idx, (k, s)) in rows.iter().take(40).enumerate() {
+    for (idx, (k, s)) in rows.iter().take(shown).enumerate() {
         let vp = format!("{}x{}", k.viewport.0, k.viewport.1);
         let _ = writeln!(
             text,
