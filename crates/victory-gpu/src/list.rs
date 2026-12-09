@@ -2987,6 +2987,11 @@ pub(super) fn barrier_groups_textures(this: This, words: &[u64], had_buf: bool) 
             return;
         }
     }
+    // Normal builds too: `@barrier_test_groups=1` (timing only, a picture may break).
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::live_off!(crate::switch::LiveFlag::BarrierTestGroups, "VICTORY_BARRIER_TEST_GROUPS") {
+        return;
+    }
     let Some(list) = host_list(this) else {
         return;
     };
@@ -3102,6 +3107,10 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::live_off!(crate::switch::LiveFlag::BarrierTestGroups, "VICTORY_BARRIER_TEST_GROUPS") {
+        return;
     }
     if let Some(list) = host_list(this) {
         with_state(this, |list, state| {

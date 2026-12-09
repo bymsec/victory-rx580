@@ -127,6 +127,11 @@ impl Controller {
     }
 
     #[inline]
+    pub fn listing_done(&self) -> bool {
+        self.listing_done.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn background_enabled(&self) -> bool {
         self.bg_enabled.load(Ordering::Relaxed)
     }
@@ -516,11 +521,11 @@ pub(crate) fn dxcache_cap_mb() -> u64 {
     })
 }
 
-/// Measures `%LOCALAPPDATA%\AMD\DxCache` total size in MiB (`None` if directory
+/// Measures `%LOCALAPPDATA%\AMD\DxcCache` (the D3D12 cache; `DxCache` is D3D11's, 12-09) total size in MiB (`None` if directory
 /// does not exist, e.g. on non-AMD GPUs).
 pub(crate) fn measure_amd_dxcache_mb() -> Option<u64> {
     let local = std::env::var_os("LOCALAPPDATA")?;
-    let dir = PathBuf::from(local).join("AMD").join("DxCache");
+    let dir = PathBuf::from(local).join("AMD").join("DxcCache");
     let entries = std::fs::read_dir(&dir).ok()?;
     let mut total_bytes = 0u64;
     for entry in entries.flatten() {

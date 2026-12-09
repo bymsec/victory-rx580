@@ -101,6 +101,54 @@ pub(crate) fn live_updated() {
         place_again();
     }
     title_highest_again();
+    title_low_again();
+}
+
+/// The title's threads that asked for "idle" or "lowest" (run below normal by
+/// `title_priority`): a handle of ours to each and the priority given then.
+/// 12-10: they stood Ready 40-93 % of the time with all 6 cores busy, and
+/// sound broke up during loads (a streaming thread among them is suspected).
+static TITLE_LOW_THREADS: std::sync::Mutex<Vec<(usize, i32)>> = std::sync::Mutex::new(Vec::new());
+/// The live `@title_low` last applied, plus 10 (`0`: none).
+static TITLE_LOW_APPLIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The priority a title thread that asks for "idle" or "lowest" runs at now,
+/// given the one it would have at start: the live `@title_low` if set.
+pub fn title_low_now(given: i32) -> i32 {
+    crate::switch::live_title_low().unwrap_or(given)
+}
+
+/// Keeps title thread `thread`, which asked for "idle" or "lowest" and was
+/// given `given`, for `@title_low`.
+pub fn title_low_thread(thread: usize, given: i32) {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut own = std::ptr::null_mut();
+    // SAFETY: as in `title_highest_thread`.
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), thread as _, GetCurrentProcess(), &mut own, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok != 0 {
+        TITLE_LOW_THREADS.lock().unwrap_or_else(|e| e.into_inner()).push((own as usize, given));
+    }
+}
+
+/// Applies a changed `@title_low` to the title's low threads (or gives each
+/// its start priority back when it was taken out).
+fn title_low_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    let live = crate::switch::live_title_low();
+    let code = live.map_or(0, |n| (n + 10) as usize);
+    if TITLE_LOW_APPLIED.swap(code, Relaxed) == code {
+        return;
+    }
+    let threads = TITLE_LOW_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(handle, given) in threads.iter() {
+        // SAFETY: as in `title_highest_again`.
+        unsafe { SetThreadPriority(handle as _, live.unwrap_or(given)) };
+    }
+    tracing::info!(threads = threads.len(), priority = ?live, "live @title_low applied to the title's idle/lowest threads (none: their start priority)");
 }
 
 /// The title's threads that asked for "highest" priority: a handle of ours

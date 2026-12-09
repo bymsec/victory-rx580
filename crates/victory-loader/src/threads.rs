@@ -26,6 +26,30 @@ struct Mapped {
 /// Every title image we mapped, in load order.
 static IMAGES: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
 
+/// FTZ|DAZ for every attached thread (`VICTORY_DENORMALS`; PR #96, Nogsx): a new
+/// Windows thread starts at the default `MXCSR` (0x1F80), not its creator's.
+#[cfg(target_arch = "x86_64")]
+static DENORMALS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn set_denormals(on: bool) {
+    DENORMALS.store(on, Ordering::Relaxed);
+}
+
+/// Sets FTZ|DAZ (`MXCSR |= 0x8040`) on this thread when [`set_denormals`] is on.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn denormals_off() {
+    if DENORMALS.load(Ordering::Relaxed) {
+        // SAFETY: SSE `stmxcsr`/`ldmxcsr` on this thread's own control register.
+        unsafe {
+            let mut csr: u32 = 0;
+            core::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+            csr |= 0x8040;
+            core::arch::asm!("ldmxcsr [{}]", in(reg) &csr, options(nostack, preserves_flags));
+        }
+    }
+}
+
 fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -252,6 +276,10 @@ static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_
 unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if reason == DLL_THREAD_ATTACH {
+        denormals_off();
     }
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process

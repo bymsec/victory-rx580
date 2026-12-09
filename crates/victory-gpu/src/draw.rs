@@ -5573,7 +5573,7 @@ impl State {
             let Some((desc, gpu, resource)) = self.table_uav(t, at) else {
                 continue;
             };
-            let Some(value) = skip_clear::value(&desc) else {
+            let Some(value) = skip_clear::value_for(&p.name, &desc) else {
                 skip_clear::note(&p.name, at, &desc, false);
                 continue;
             };
@@ -7638,6 +7638,14 @@ impl State {
             SKIPPED_BY_LIST.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            // An indirect dispatch's images are cleared as a direct one's.
+            if kind == 2 && skip_clear::on() {
+                let listed = crate::pipeline::host_pipeline(self.pipeline as This)
+                    .is_some_and(|p| skip_clear::listed(&p.name));
+                if listed {
+                    self.clear_skipped_outputs(list);
+                }
+            }
             return true;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {

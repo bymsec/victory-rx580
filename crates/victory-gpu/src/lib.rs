@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+mod allocwatch;
+#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;
@@ -178,7 +180,7 @@ pub fn title_crashed() {
 #[cfg(windows)]
 pub use cores::title_affinity;
 #[cfg(windows)]
-pub use cores::{stream_priority, title_highest_now, title_highest_thread};
+pub use cores::{stream_priority, title_highest_now, title_highest_thread, title_low_now, title_low_thread};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

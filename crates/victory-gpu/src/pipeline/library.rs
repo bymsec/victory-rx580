@@ -543,7 +543,28 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().to_hex()[..32].to_owned()
+    let name = h.finalize().to_hex()[..32].to_owned();
+    trace_parts(kind, root, code, state, &name);
+    name
+}
+
+/// `VICTORY_PSO_TRACE=<file>`: one line per pipeline description appended to
+/// the file (label, kind, hashes of the root blob and each stage's code, the
+/// state, the name), to compare what a run and `victory warm` hand the driver.
+fn trace_parts(kind: &str, root: &[u8], code: &[&[u8]], state: &str, name: &str) {
+    use std::io::Write;
+    static OUT: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_PSO_TRACE")?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    }) else {
+        return;
+    };
+    let hash = |b: &[u8]| blake3::hash(b).to_hex()[..16].to_owned();
+    let label = LABEL.with(|l| l.borrow().clone());
+    let codes: Vec<String> = code.iter().map(|c| format!("{}:{}", c.len(), hash(c))).collect();
+    let line = format!("{name}\t{label}\t{kind}\troot {}:{}\tcode {}\tstate {state}\n", root.len(), hash(root), codes.join(","));
+    let _ = out.lock().unwrap_or_else(|e| e.into_inner()).write_all(line.as_bytes());
 }
 
 /// The pipeline named `name`: loaded from `base` or `delta` by `load` if it is

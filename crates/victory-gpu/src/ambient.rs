@@ -400,7 +400,10 @@ void mean() {
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    // `@ambient_larpfall` (Larp-Fall v2.2): sky seen through a window at 1000 m
+    // weighs 1e6 against a room's 9 and floods it with sky light.
+    float area_w = ((probe & 4u) != 0u) ? ((p.z >= 200.0) ? 0.02 : min(p.z * p.z, 25.0)) : p.z * p.z;
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, area_w);
 }
 #endif
 
@@ -498,14 +501,17 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float room = dot(cells[CELLS].rgb, LUMA), here = dot(seen_there, LUMA);
+    // `@ambient_larpfall` (Larp-Fall v2.1): near air no brighter than the darker
+    // of room and spot, so a sunny window does not fill a room with milky fog.
+    float cap = air * (((probe & 4u) != 0u) ? lerp(min(room, here), here, far * far) : lerp(room, here, far));
     float3 c = scattered[at];
     if ((probe & 2u) != 0u && bad3(c)) {
         scattered[at] = 0.0;
         return;
     }
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap && has > 1e-6) scattered[at] = c * (cap / has);
 }
 #endif
 
@@ -549,7 +555,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            float range_w = saturate(1.0 - vv / (radius * radius));
+            // `@ambient_larpfall` (Larp-Fall v2.1): no darkening across a silhouette's
+            // depth jump (speckled trails behind vehicles).
+            if ((probe & 4u) != 0u) range_w *= saturate(1.0 - abs(v.z) / max(0.12 * c.z, 0.20));
+            sum += max(over, 0.0) / sqrt(vv + 1e-6) * range_w;
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
@@ -1032,7 +1042,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = follow(role).to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
-    words[11] = u32::from(crate::lightprobe::on()) | (u32::from(safe) << 1);
+    words[11] = u32::from(crate::lightprobe::on())
+        | (u32::from(safe) << 1)
+        | (u32::from(crate::live_off!(crate::switch::LiveFlag::AmbientLarpFall, "VICTORY_AMBIENT_LARPFALL")) << 2);
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();

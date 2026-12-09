@@ -484,6 +484,10 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     let priority = if asked == HIGHEST {
         victory_gpu::title_highest_thread(thread as usize, priority);
         victory_gpu::title_highest_now(priority)
+    } else if (-15..=-2).contains(&asked) {
+        // An "idle" or "lowest" thread is kept for the live `@title_low` (12-10 sound).
+        victory_gpu::title_low_thread(thread as usize, priority);
+        victory_gpu::title_low_now(priority)
     } else {
         priority
     };

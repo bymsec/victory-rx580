@@ -303,7 +303,22 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// Last descriptor class (`KIND_*`) written into each view-heap slot so
+    /// nulling a slot whose resource or descriptor record was released keeps
+    /// its SRV/UAV/CBV dimension instead of clobbering buffer or 3D-UAV slots
+    /// with a 2D texture SRD on GCN4/Polaris.
+    slot_kind: Vec<std::sync::atomic::AtomicU8>,
+    /// Title slots nulled while GPU submissions (`<= after`) were in flight,
+    /// overwritten only once those submissions finish (`flush_deferred_nulls`).
+    deferred_nulls: Mutex<Vec<(u64, u32)>>,
 }
+
+const KIND_TEX2D_SRV: u8 = 0;
+const KIND_BUF_SRV: u8 = 1;
+const KIND_BUF_UAV: u8 = 2;
+const KIND_CBV: u8 = 3;
+const KIND_TEX_SRV_BASE: u8 = 8;
+const KIND_TEX_UAV_BASE: u8 = 24;
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
 /// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=0`:
@@ -2371,6 +2386,10 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            slot_kind: (0..if sampler { 0 } else { count + extra })
+                .map(|_| std::sync::atomic::AtomicU8::new(KIND_TEX2D_SRV))
+                .collect(),
+            deferred_nulls: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -3099,6 +3118,7 @@ impl HostHeap {
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
+                self.note_kind(index, view_slot_kind(&view));
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
                 self.clear_twin(index);
@@ -3205,6 +3225,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
+        self.flush_deferred_nulls(finished);
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
             if flips.is_empty() {
@@ -3288,6 +3309,7 @@ impl HostHeap {
                 }
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
+                self.note_kind(f.index, view_slot_kind(&view));
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -3337,6 +3359,9 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// While GPU submissions are running, defers overwriting the shader-visible
+    /// slot until those submissions finish (`flush_deferred_nulls`) while
+    /// keeping the old resource alive in `retire`.
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -3346,12 +3371,84 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => self.put_null_for(&view, index),
-            None => self.put_null_view(index),
+        if !crate::live_off!(crate::switch::LiveFlag::DeferredNulls, "VICTORY_DEFERRED_NULLS") {
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(view) => self.put_null_for(&view, index),
+                None => self.put_null_view(index),
+            }
+            self.clear_twin(index);
+            self.keep(index, None);
+            return;
+        }
+        if let Some(view) = view_at(key as u32, (key >> 32) as u32)
+            && let Some(kind) = known_view_slot_kind(&view)
+        {
+            self.note_kind(index, kind);
+        }
+        if !self.sampler {
+            let (started, finished) = crate::host::submissions();
+            let after = started + crate::queue::queued();
+            if after > finished {
+                self.deferred_nulls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((after, index));
+                self.keep(index, None);
+                return;
+            }
+            self.put_null_by_kind(self.kind_of(index), index);
         }
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// Emits typed null descriptors for slots unmade while GPU submissions were
+    /// in flight once those submissions (`<= finished`) have retired, provided
+    /// the slot was not remade since.
+    pub(crate) fn flush_deferred_nulls(&self, finished: u64) {
+        if self.sampler {
+            return;
+        }
+        let ready: Vec<u32> = {
+            let mut list = self.deferred_nulls.lock().unwrap_or_else(|e| e.into_inner());
+            if list.is_empty() {
+                return;
+            }
+            let mut ready = Vec::new();
+            list.retain(|&(after, slot)| {
+                if after <= finished {
+                    ready.push(slot);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !ready.is_empty() && !list.is_empty() {
+                ready.retain(|slot| !list.iter().any(|&(_, pending)| pending == *slot));
+            }
+            ready.sort_unstable();
+            ready.dedup();
+            ready
+        };
+        for slot in ready {
+            let _made = self.made.lock(slot);
+            if self.made.get(slot) == Some(0) {
+                self.put_null_by_kind(self.kind_of(slot), slot);
+                self.clear_twin(slot);
+            }
+        }
+    }
+
+    fn note_kind(&self, index: u32, kind: u8) {
+        if let Some(slot) = self.slot_kind.get(index as usize) {
+            slot.store(kind, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn kind_of(&self, index: u32) -> u8 {
+        self.slot_kind
+            .get(index as usize)
+            .map_or(KIND_TEX2D_SRV, |s| s.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3839,6 +3936,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        self.note_kind(index, view_slot_kind(view));
         let _making = super::enter_view_make();
         let kept = make_twinned(view, self.at(index), self.twin(index));
         self.table_word(index, if kept.is_some() { slot_word(view) | twin_by_bits() } else { 0 });
@@ -4505,6 +4603,11 @@ impl HostHeap {
         null_for(view, self.cpu(to));
     }
 
+    fn put_null_by_kind(&self, kind: u8, to: u32) {
+        self.note_written(to);
+        null_by_kind(kind, self.cpu(to));
+    }
+
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
@@ -4738,6 +4841,7 @@ impl HostHeap {
             host.device
                 .CreateConstantBufferView(Some(&desc), self.at(index))
         };
+        self.note_kind(index, KIND_CBV);
         self.put(index);
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
@@ -4963,6 +5067,7 @@ impl HostHeap {
         // zero location makes a null constant buffer view).
         unsafe {
             host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
+            self.note_kind(index, KIND_CBV);
             self.put(index);
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
@@ -5248,6 +5353,7 @@ impl HostHeap {
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    self.note_kind(index, view_slot_kind(&view));
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
@@ -5267,6 +5373,7 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            self.note_kind(index, view_slot_kind(&view));
             let kept = if later {
                 None
             } else {
@@ -7613,6 +7720,117 @@ fn copy_cached_null(at: D3D12_CPU_DESCRIPTOR_HANDLE, slot: usize) -> bool {
     // SAFETY: `at` is a live CBV/SRV/UAV descriptor slot and `src` is in `NULL_CACHE`.
     unsafe { host.device.CopyDescriptorsSimple(1, at, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     true
+}
+
+/// Compact descriptor class (`KIND_*`) for `view`, used so `unmake` can emit a
+/// matching typed null descriptor even after the viewed resource or record has
+/// been released.
+fn view_slot_kind(view: &View) -> u8 {
+    known_view_slot_kind(view).unwrap_or(KIND_TEX2D_SRV)
+}
+
+/// Returns `None` when `view` names an object without an explicit view
+/// dimension whose resource has already been released (so `buffer_bytes` can no
+/// longer tell a buffer from a 2D texture, and the previously recorded
+/// `slot_kind` must be preserved).
+fn known_view_slot_kind(view: &View) -> Option<u8> {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let is_live_tex = |r: &usize| crate::resource::host_resource(*r as crate::object::This).is_some();
+    match view {
+        View::Unordered(r, _, desc) => {
+            if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) {
+                Some(KIND_BUF_UAV)
+            } else if let Some(d) = desc {
+                Some(KIND_TEX_UAV_BASE + d[1].min(11) as u8)
+            } else if is_live_tex(r) {
+                Some(KIND_TEX_UAV_BASE)
+            } else {
+                None
+            }
+        }
+        View::Placed(true, resource, desc) => {
+            if resource[0] == 1 {
+                Some(KIND_BUF_UAV)
+            } else {
+                Some(KIND_TEX_UAV_BASE + desc[1].min(11) as u8)
+            }
+        }
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => Some(KIND_BUF_SRV),
+        View::Placed(false, resource, _) if resource[0] == 1 => Some(KIND_BUF_SRV),
+        View::Shader(_, Some(desc)) if (2..=10).contains(&desc[1]) => {
+            Some(KIND_TEX_SRV_BASE + desc[1] as u8)
+        }
+        View::Placed(false, _, desc) if (2..=10).contains(&desc[1]) => {
+            Some(KIND_TEX_SRV_BASE + desc[1] as u8)
+        }
+        View::Shader(r, None) if !is_live_tex(r) => None,
+        View::Constant(..) => Some(KIND_CBV),
+        _ => Some(KIND_TEX2D_SRV),
+    }
+}
+
+/// Emits a typed null descriptor matching `kind` (`KIND_*`) into `at`.
+fn null_by_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    match kind {
+        KIND_BUF_SRV => null_buffer_view(at),
+        KIND_BUF_UAV => {
+            if copy_cached_null(at, NULL_UAV_BUFFER) {
+                return;
+            }
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+        }
+        KIND_CBV => {
+            if copy_cached_null(at, NULL_CBV) {
+                return;
+            }
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+        }
+        k if (KIND_TEX_SRV_BASE + 2..=KIND_TEX_SRV_BASE + 10).contains(&k) => {
+            let mut w = [0u32; 10];
+            w[1] = u32::from(k - KIND_TEX_SRV_BASE);
+            null_like(&w, at);
+        }
+        k if (KIND_TEX_UAV_BASE..=KIND_TEX_UAV_BASE + 11).contains(&k) => {
+            let dim = (k > KIND_TEX_UAV_BASE).then(|| u32::from(k - KIND_TEX_UAV_BASE));
+            let cached_slot = match dim.map(|d| D3D12_UAV_DIMENSION(d as i32)) {
+                Some(D3D12_UAV_DIMENSION_TEXTURE1D) => NULL_UAV_TEX_BASE,
+                Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => NULL_UAV_TEX_BASE + 1,
+                Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => NULL_UAV_TEX_BASE + 3,
+                Some(D3D12_UAV_DIMENSION_TEXTURE3D) => NULL_UAV_TEX_BASE + 4,
+                _ => NULL_UAV_TEX_BASE + 2,
+            };
+            if copy_cached_null(at, cached_slot) {
+                return;
+            }
+            let desc = null_uav_desc(dim);
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+        }
+        _ => null_view(at),
+    }
 }
 
 fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {

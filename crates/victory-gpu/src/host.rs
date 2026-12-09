@@ -862,6 +862,7 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
+    crate::descriptor::flush_deferred_nulls();
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1526,6 +1527,7 @@ fn create() -> windows::core::Result<Host> {
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Static samplers in the cache's order, before any pipeline has one.
         crate::pipeline::samplers::prime(&device);
+        crate::allocwatch::install(windows::core::Interface::as_raw(&device));
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -2028,7 +2030,17 @@ pub(crate) struct HostList {
     emu_hist: OnceLock<Option<ID3D12Resource>>,
     #[cfg(feature = "diagnostics")]
     emu_hist_compact: Mutex<Vec<bool>>,
+    /// With `VICTORY_PIPE_STATS=1` (timing on): the card's pipeline counters
+    /// around each noted draw; per query its note, and whether one is open.
+    #[cfg(feature = "diagnostics")]
+    pstats: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    #[cfg(feature = "diagnostics")]
+    pstat_notes: Mutex<(Vec<u32>, bool)>,
 }
+
+/// Pipeline statistics queries a list holds (`VICTORY_PIPE_STATS=1`).
+#[cfg(feature = "diagnostics")]
+const PSTATS: u32 = 4096;
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
@@ -6595,6 +6607,10 @@ impl Host {
                 emu_hist: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 emu_hist_compact: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                pstats: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                pstat_notes: Mutex::default(),
             };
             #[cfg(feature = "diagnostics")]
             out.note_timing(|| "list_prelude setup".to_owned());
@@ -8975,6 +8991,9 @@ impl Host {
                         crate::copystat::command_took(&op, ms);
                         noted += ms;
                     }
+                    for (op, c) in runs[run].counters() {
+                        crate::copystat::command_counted(&op, &c);
+                    }
                 }
                 crate::copystat::list_took(_kind, wall, (noted * 1e3) as u64);
             }
@@ -9416,6 +9435,68 @@ impl HostList {
                 Some((heap?, back?))
             })
             .as_ref()
+    }
+
+    /// The pipeline statistics heap and its read-back buffer (`VICTORY_PIPE_STATS=1`, timing on).
+    #[cfg(feature = "diagnostics")]
+    fn pstats(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !timing() || !*ON.get_or_init(|| crate::switch::on("VICTORY_PIPE_STATS")) {
+            return None;
+        }
+        self.pstats
+            .get_or_init(|| {
+                let device = &host()?.device;
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                let mut back: Option<ID3D12Resource> = None;
+                let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(PSTATS) * 88,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                // SAFETY: plain object creation.
+                unsafe {
+                    device
+                        .CreateQueryHeap(
+                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: PSTATS, NodeMask: 0 },
+                            &mut heap,
+                        )
+                        .ok()?;
+                    device
+                        .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                        .ok()?;
+                }
+                Some((heap?, back?))
+            })
+            .as_ref()
+    }
+
+    /// The pipeline counters of each noted draw (after the list ran): note text and
+    /// `D3D12_QUERY_DATA_PIPELINE_STATISTICS` as 11 words.
+    #[cfg(feature = "diagnostics")]
+    fn counters(&self) -> Vec<(String, [u64; 11])> {
+        let marks = self.pstat_notes.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+        let (Some((_, back)), false) = (self.pstats(), marks.is_empty()) else {
+            return Vec::new();
+        };
+        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer the finished list resolved into.
+        unsafe {
+            if back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: marks.len() * 88 }), Some(&mut data)).is_err() {
+                return Vec::new();
+            }
+            let s = std::slice::from_raw_parts(data.cast::<[u64; 11]>(), marks.len());
+            let out = marks.iter().zip(s).filter_map(|(&at, &c)| Some((notes.get(at as usize)?.0.clone(), c))).collect();
+            back.Unmap(0, None);
+            out
+        }
     }
 
     /// The noted commands that took longest on the GPU, longest first, as
@@ -9921,6 +10002,20 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some((heap, back)) = self.pstats() {
+            let mut m = self.pstat_notes.lock().unwrap_or_else(|e| e.into_inner());
+            let n = m.0.len() as u32;
+            // SAFETY: an open list, our heap and read-back buffer.
+            unsafe {
+                if std::mem::take(&mut m.1) {
+                    self.list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, n - 1);
+                }
+                if n > 0 {
+                    self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, n, back, 0);
+                }
+            }
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -10053,6 +10148,10 @@ impl HostList {
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.emu_hist_compact.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        {
+            *self.pstat_notes.lock().unwrap_or_else(|e| e.into_inner()) = (Vec::new(), false);
+        }
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -10848,6 +10947,22 @@ impl HostList {
                 }
             }
             let what = what();
+            if let Some((heap, _)) = self.pstats() {
+                let mut m = self.pstat_notes.lock().unwrap_or_else(|e| e.into_inner());
+                let n = m.0.len() as u32;
+                let draw = matches!(what.split(' ').next(), Some("emulated" | "draw" | "indexed" | "indirect" | "emudirect"));
+                // SAFETY: an open list and our query heap.
+                unsafe {
+                    if std::mem::take(&mut m.1) {
+                        self.list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, n - 1);
+                    }
+                    if draw && n < PSTATS {
+                        self.list.BeginQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, n);
+                        m.0.push(at);
+                        m.1 = true;
+                    }
+                }
+            }
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
             let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
             const UNICODE: u32 = 0;

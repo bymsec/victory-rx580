@@ -70,6 +70,8 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// One of the title's culling programs ([`Pending::culls`]).
+    culls: OnceLock<bool>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -97,7 +99,21 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            culls: OnceLock::new(),
         }
+    }
+
+    /// One of the title's culling programs (`CS_Tree_/Prop_/Grass_/Slod_BatchCull`,
+    /// `CS_BatchCullMeshlets`, the depth pyramid and the counts' resets, by the
+    /// names in their containers): a dropped one leaves stale counts and trees
+    /// and objects go (MiniXS `LARP_CULL_FIRST`). Always waited for in full.
+    pub(crate) fn culls(&self) -> bool {
+        *self.culls.get_or_init(|| {
+            const NAMES: [&[u8]; 6] = [b"BatchCull", b"CullMeshlets", b"DepthPyramid", b"HiZ", b"Hzb", b"ResetCount"];
+            self.shaders
+                .iter()
+                .any(|s| NAMES.iter().any(|n| s.container.windows(n.len()).any(|w| w == *n)))
+        })
     }
 
     /// Whether this is a compute pipeline.
@@ -426,8 +442,52 @@ static LIVE_NONLASTING_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// non-DXR / emulated-mesh hosts (ported from larp LARP12 `LARP_PIPELINE_WAIT_MS=50`).
 const DEFAULT_NON_LASTING_WAIT_MS: u64 = 50;
 
-/// Takes the lines `@pipewait=<ms>` and `@nonlasting_wait=<ms>` of the skip file.
+/// Live `@lasting_wait=<ms>` (`u64::MAX` = unset: `VICTORY_LASTING_LIVE_WAIT_MS`).
+static LIVE_LASTING_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// In the world, what a compute or screen pipeline not made yet is waited for
+/// (`@lasting_wait=<ms>`, `VICTORY_LASTING_LIVE_WAIT_MS`, default 50 ms; 10000
+/// = as before). The full [`lasting_wait_budget`] froze the world 4-11 s for
+/// each compute pipeline the AMD driver compiled (run 230641); past this the
+/// dispatch is left out until the pipeline is made. One-time bakes (bake
+/// pixel shaders, ambient and probe shaders), the boot wait and the first
+/// [`boot_frames`] world frames keep the full wait.
+fn lasting_budget_now(p: &Pending, frame: u64) -> Duration {
+    let full = lasting_wait_budget();
+    let live = LIVE_LASTING_MS.load(Ordering::Relaxed);
+    let cap = if live != u64::MAX {
+        Duration::from_millis(live)
+    } else {
+        static ENV: OnceLock<Duration> = OnceLock::new();
+        *ENV.get_or_init(|| {
+            Duration::from_millis(
+                std::env::var("VICTORY_LASTING_LIVE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50),
+            )
+        })
+    };
+    if cap >= full
+        || p.culls()
+        || super::prep::state() == super::prep::PrepState::Waiting
+        || p.shaders.iter().any(|s| {
+            BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()) || s.ambient.is_some() || s.probe.is_some()
+        })
+    {
+        return full;
+    }
+    let in_world = world_frame_offset(frame, WAITING.load(Ordering::Relaxed)).is_some_and(|wf| wf >= boot_frames());
+    if in_world { cap } else { full }
+}
+
+/// Takes the lines `@pipewait=<ms>`, `@nonlasting_wait=<ms>` and `@lasting_wait=<ms>` of the skip file.
 pub(crate) fn read_live_wait(text: &str) {
+    let lw = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@lasting_wait=")?.trim().parse::<f64>().ok())
+        .filter(|ms| ms.is_finite() && (0.0..=20_000.0).contains(ms))
+        .map_or(u64::MAX, |ms| ms.round() as u64);
+    if LIVE_LASTING_MS.swap(lw, Ordering::Relaxed) != lw && lw != u64::MAX {
+        tracing::info!(millis = lw, "world wait for compute and screen pipelines (@lasting_wait)");
+    }
     let ms = text
         .lines()
         .find_map(|l| l.trim().strip_prefix("@pipewait=")?.trim().parse::<f64>().ok())
@@ -810,9 +870,12 @@ pub(crate) fn start_boot_warm() {
                     }
                     true
                 });
+                wait_title_quiet();
                 let dxcache_mb = super::prep::measure_amd_dxcache_mb().unwrap_or(0);
                 controller.set_dxcache_mb(dxcache_mb);
                 tracing::info!(
+                    total = controller.snapshot().total,
+                    secs = began.elapsed().as_secs(),
                     wanted = wanted.len(),
                     matched_known = loaded,
                     queued,
@@ -857,16 +920,63 @@ fn finish_prep(p: &Pending) {
     super::prep::write_status_file(false);
 }
 
+/// When the title last created a pipeline (`crate::host::now_ms`).
+static TITLE_CREATED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_BOOT_WAIT_CREATED` (default on): the boot wait also counts listed
+/// pipelines the title creates while it loads. A first run has no
+/// `known-pipelines.bin` (the title's code, never shipped), so the wait had
+/// nothing to count and every one of them was compiled in the world (4-11 s
+/// freezes on compute pipelines, run 230641).
+fn boot_wait_created() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BOOT_WAIT_CREATED").is_none_or(|v| v != "0"))
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    TITLE_CREATED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+    let c = super::prep::controller();
     if p.made.get().is_none()
         && !p.shaders.is_empty()
-        && !super::prep::controller().dxcache_capped()
+        && !c.dxcache_capped()
         && super::library::wanted_early(&p.key)
     {
+        if boot_wait_created()
+            && c.holding_input()
+            && !c.listing_done()
+            && !is_bad_key(&p.key)
+            && !super::any_shader_skipped_always(&p.shaders)
+            && !p.in_prep.swap(true, Ordering::AcqRel)
+        {
+            c.add_total(1);
+            // Made between the check above and here: count it as finished.
+            if p.made.get().is_some() {
+                finish_prep(p);
+            }
+        }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
+    }
+}
+
+/// Holds the boot wait's listing open until the title has created no
+/// pipeline for `VICTORY_BOOT_QUIET_MS` (default 20 s; at most 5 min), so the
+/// listed ones it creates while loading are all counted. 5 s closed it after
+/// 901 of ~5,000 (first-run test 233257: the compiling workers slow the
+/// title's loading, which creates them in bursts).
+fn wait_title_quiet() {
+    if !boot_wait_created() {
+        return;
+    }
+    let quiet = std::env::var("VICTORY_BOOT_QUIET_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20_000u64);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(300)
+        && super::prep::state() == super::prep::PrepState::Waiting
+        && crate::host::now_ms().saturating_sub(TITLE_CREATED_AT.load(Ordering::Relaxed)) < quiet
+    {
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -889,7 +999,7 @@ fn wait(p: &Pending, frame: u64) {
     let lasting = p.lasting();
     let (slot, budget) = if let Some(nl_budget) = non_lasting_wait_budget() {
         if lasting {
-            (1usize, lasting_wait_budget())
+            (1usize, lasting_budget_now(p, frame))
         } else {
             (2usize, nl_budget)
         }

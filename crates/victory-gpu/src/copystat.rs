@@ -215,6 +215,18 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// line by what they ran (a pipeline, or the kind of command): how many,
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
+/// With `VICTORY_PIPE_STATS=1`: per key as above, draws and their summed
+/// IAVertices, IAPrimitives, VSInvocations, CInvocations, CPrimitives, PSInvocations.
+static COUNTERS_BY_WORK: Mutex<Option<HashMap<String, [u64; 7]>>> = Mutex::new(None);
+
+/// A noted draw's pipeline counters (`D3D12_QUERY_DATA_PIPELINE_STATISTICS`).
+pub(crate) fn command_counted(op: &str, c: &[u64; 11]) {
+    let mut by = COUNTERS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_default();
+    for (s, v) in e.iter_mut().zip([1, c[0], c[1], c[2], c[5], c[6], c[7]]) {
+        *s += v;
+    }
+}
 
 /// What a list of a submission is, for a timing run's sums by list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,16 +283,41 @@ pub(crate) fn command_took(op: &str, ms: f64) {
     e.2 = e.2.max(us);
 }
 
+/// How many lines each "largest first" list of the log prints:
+/// `VICTORY_DIAG_TOP=<n>`, else each list's own default.
+fn top(default: usize) -> usize {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    N.get_or_init(|| std::env::var("VICTORY_DIAG_TOP").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(default)
+}
+
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
 /// `[mesh ..., pixel ...]`) with the command's first word, or without a
-/// pipeline its first two words.
+/// pipeline its first two words. `VICTORY_TIMING_BY_PASS=1` adds the sizes
+/// and formats of its targets and depth, so one pipeline's shadow, main
+/// and reflection passes sum apart.
 fn command_key(op: &str) -> String {
+    static BY_PASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let head = op.split(" | ").next().unwrap_or(op);
     let word = head.split(' ').next().unwrap_or("");
-    match (head.find('['), head.find(']')) {
+    let mut key = match (head.find('['), head.find(']')) {
         (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
         _ => head.split(' ').take(2).collect::<Vec<_>>().join(" "),
+    };
+    if *BY_PASS.get_or_init(|| crate::switch::on("VICTORY_TIMING_BY_PASS"))
+        && let Some(at) = head.find(" targets ")
+    {
+        let pass = &head[at..head.find(" state [").unwrap_or(head.len())];
+        key.push_str(" on");
+        for t in pass.split(|c: char| " \"[](),".contains(c)) {
+            let size = t.split_once('x').is_some_and(|(w, h)| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) && h.bytes().all(|b| b.is_ascii_digit()));
+            if size || t == "depth" || t == "None" || (t.len() > 1 && t.starts_with('f') && t[1..].bytes().all(|b| b.is_ascii_digit())) {
+                key.push(' ');
+                key.push_str(t);
+            }
+        }
     }
+    key
 }
 
 /// The card was waited for `us` for a submission; `what` names it if it is
@@ -1436,7 +1473,7 @@ pub(crate) fn log(frames: f64) {
     let by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
-    for (what, (n, us)) in by.into_iter().take(12) {
+    for (what, (n, us)) in by.into_iter().take(top(12)) {
         tracing::info!(
             "  the card's time by what ran: {:.1} ms a frame in {:.1} submissions a frame: {}",
             us as f64 / 1e3 / frames,
@@ -1504,12 +1541,30 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    for (what, (n, us, longest)) in by.into_iter().take(top(40)) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,
             n as f64 / frames,
             longest as f64 / 1e3
+        );
+    }
+    let counted = COUNTERS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut counted: Vec<_> = counted.into_iter().flatten().collect();
+    counted.sort_by_key(|(_, c)| std::cmp::Reverse(c[3]));
+    for (what, c) in counted.into_iter().take(top(40)) {
+        let f = |i: usize| c[i] as f64 / frames;
+        tracing::info!(
+            "  the card's counters by command (timing run), per frame: {:.1} draws, {:.0} indices, {:.0} triangles in, \
+             {:.0} vertex shader runs ({:.2} a triangle), {:.0} to the clipper, {:.0} drawn, {:.0} pixel shader runs: {what}",
+            f(0),
+            f(1),
+            f(2),
+            f(3),
+            c[3] as f64 / c[2].max(1) as f64,
+            f(4),
+            f(5),
+            f(6)
         );
     }
     tracing::info!(

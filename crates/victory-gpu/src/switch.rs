@@ -197,10 +197,18 @@ pub(crate) enum LiveFlag {
     // `@twin_shift=0` nulls them again as before, live (the translation still
     // adds the table's shift, which is then 0 for them).
     TwinShift = 79,
+    // 12-09 (PR #96 by Nogsx, from Larp-Fall v2.1/v2.2): ambient sky-weight cap,
+    // indoor air clamp, AO silhouette depth-jump filter (`VICTORY_AMBIENT_LARPFALL`,
+    // default OFF).
+    AmbientLarpFall = 80,
+    // 12-09 (PR #68 by Nogsx): descriptor slots made null only after the GPU
+    // work that may read them is done, as a null of the slot's own kind
+    // (`VICTORY_DEFERRED_NULLS`, default OFF).
+    DeferredNulls = 81,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 80;
+const LIVE_COUNT: usize = 82;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -284,6 +292,8 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("ambient_safe", LiveFlag::AmbientSafe),
     ("ui_plane_fallback", LiveFlag::UiPlaneFallback),
     ("twin_shift", LiveFlag::TwinShift),
+    ("ambient_larpfall", LiveFlag::AmbientLarpFall),
+    ("deferred_nulls", LiveFlag::DeferredNulls),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.
@@ -433,6 +443,11 @@ static LIVE_VIEW_THREADS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(windows)]
 static LIVE_TITLE_HIGHEST: AtomicUsize = AtomicUsize::new(0);
 
+/// Live priority for the title's threads that ask for "idle" or "lowest"
+/// (`@title_low=<-2..2>`), stored plus 10; `0` = unset.
+#[cfg(windows)]
+static LIVE_TITLE_LOW: AtomicUsize = AtomicUsize::new(0);
+
 /// Cached `VICTORY_FPS_WAVE` master env check (default ON unless `"0"`).
 #[cfg(windows)]
 #[inline(always)]
@@ -522,11 +537,20 @@ pub(crate) fn read_live(text: &str) {
     let mut late_lists = 0usize;
     let mut view_threads = 0usize;
     let mut title_highest = 0usize;
+    let mut title_low = 0usize;
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix('@') else { continue };
         let Some((k, v)) = rest.split_once('=') else { continue };
         let k = k.trim();
         let v = v.trim();
+        if k.eq_ignore_ascii_case("title_low") {
+            if let Ok(n) = v.parse::<i32>()
+                && (-2..=2).contains(&n)
+            {
+                title_low = (n + 10) as usize;
+            }
+            continue;
+        }
         if k.eq_ignore_ascii_case("title_highest") {
             if let Ok(n) = v.parse::<i32>()
                 && (-2..=1).contains(&n)
@@ -601,6 +625,14 @@ pub(crate) fn read_live(text: &str) {
         tracing::info!(view_threads, "live @view_threads changed (0 = the started count)");
     }
     LIVE_TITLE_HIGHEST.store(title_highest, Relaxed);
+    LIVE_TITLE_LOW.store(title_low, Relaxed);
+}
+
+/// Live `@title_low=<-2..2>` if set, else `None`.
+#[cfg(windows)]
+pub(crate) fn live_title_low() -> Option<i32> {
+    let n = LIVE_TITLE_LOW.load(Relaxed);
+    (n > 0).then(|| n as i32 - 10)
 }
 
 /// Live `@title_highest=<-2..1>` if set, else `None`.
