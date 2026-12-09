@@ -80,6 +80,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod bary;
 mod bitcode;
 mod container;
 mod cost;
@@ -117,6 +118,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bary::{bary_producer_gs, ps_needs_bary_gs};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
@@ -537,6 +539,9 @@ pub struct UserData {
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MESH_OUTPUT_OVERFLOW => {
+            lower::with_emulate_mesh(|| translate_plain(container))
+        }
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
@@ -587,6 +592,9 @@ pub fn emit_with_retries(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     match emit(c, native, p, st, io, res) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MESH_OUTPUT_OVERFLOW => {
+            lower::with_emulate_mesh(|| emit(c, native, p, st, io, res))
+        }
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| emit(c, native, p, st, io, res))
         }
@@ -4315,6 +4323,13 @@ mod barycentric_tests {
         }
     }
 
+    struct PascalBaryGuard(Option<bool>);
+    impl Drop for PascalBaryGuard {
+        fn drop(&mut self) {
+            super::lower::TEST_PASCAL_BARY.set(self.0);
+        }
+    }
+
     /// Without hardware barycentrics (e.g. RX 580 Polaris), weighted/per-vertex
     /// interpolation avoids `SV_Barycentrics` and `attributeAtVertex` (`SFI0`
     /// flag `0x2_0000`) so pipeline creation is not refused.
@@ -4324,6 +4339,7 @@ mod barycentric_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _guard = BarycentricGuard(super::lower::TEST_BARYCENTRICS.replace(Some(false)));
+        let _pascal = PascalBaryGuard(super::lower::TEST_PASCAL_BARY.replace(Some(false)));
         let [e0, e1] = exp_mrt0(2);
         let words = [
             0x7E06_02F0, // v_mov_b32 v3, 0.5
@@ -4353,6 +4369,7 @@ mod barycentric_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _guard = BarycentricGuard(super::lower::TEST_BARYCENTRICS.replace(Some(false)));
+        let _pascal = PascalBaryGuard(super::lower::TEST_PASCAL_BARY.replace(Some(false)));
         let [e0, e1] = exp_mrt0(2);
         let words = [
             0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
@@ -4377,6 +4394,7 @@ mod barycentric_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _guard = BarycentricGuard(super::lower::TEST_BARYCENTRICS.replace(Some(false)));
+        let _pascal = PascalBaryGuard(super::lower::TEST_PASCAL_BARY.replace(Some(false)));
         let [e0, e1] = exp_mrt0(2);
         let p10_words = [
             0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
@@ -4488,12 +4506,6 @@ mod barycentric_tests {
 
     #[test]
     fn pascal_barycentrics_emulation_validates_ps_and_passthrough_vs() {
-        struct PascalBaryGuard(Option<bool>);
-        impl Drop for PascalBaryGuard {
-            fn drop(&mut self) {
-                super::lower::TEST_PASCAL_BARY.set(self.0);
-            }
-        }
         let _bary = BarycentricGuard(super::lower::TEST_BARYCENTRICS.replace(Some(false)));
         let _pascal = PascalBaryGuard(super::lower::TEST_PASCAL_BARY.replace(Some(true)));
         let [e0, e1] = exp_mrt0(2);

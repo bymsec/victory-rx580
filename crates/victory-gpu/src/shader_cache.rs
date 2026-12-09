@@ -419,9 +419,16 @@ fn build() -> [u8; 32] {
             if !victory_shader::emit::mesh_oob_cull_on() {
                 hash.update(b"VICTORY_MESH_OOB_CULL=0");
             }
-            if victory_shader::emit::pascal_bary_on() {
-                hash.update(b"VICTORY_PASCAL_BARY=1");
-            }
+        }
+        // Barycentric emulation on a host without `SV_Barycentrics` (on by
+        // default, `VICTORY_PASCAL_BARY=0` opts out) changes pixel shaders on
+        // every such host, not only wave32 emulated-mesh ones. The marker is
+        // absent when the switch is off, so entries translated with the flat
+        // fallback keep their key and stay usable.
+        if victory_shader::emit::pascal_bary_on()
+            && !victory_shader::emit::barycentrics_supported()
+        {
+            hash.update(b"VICTORY_PASCAL_BARY=1");
         }
         // Non-default wave32 CS bisect switches only: defaults leave the key
         // byte-identical on both AMD and default wave32 NVIDIA hosts.

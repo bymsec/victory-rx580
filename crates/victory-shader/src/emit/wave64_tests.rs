@@ -1738,6 +1738,16 @@ fn psv0_wave_and_threads(dxil: &[u8]) -> (u32, u32, u32) {
     (wave_min, wave_max, threads_x)
 }
 
+fn check_emulated_mesh_graphics_pso(host: &Host, emu: &super::MeshEmulation) {
+    let ps = super::host::stub_ps();
+    host.emulated_mesh_graphics_pipeline(emu, &ps)
+        .expect("Pascal emulated-mesh pass-through graphics PSO");
+    eprintln!(
+        "{}: emulated-mesh pass-through graphics PSO created",
+        host.adapter_name().as_deref().unwrap_or("D3D12 adapter")
+    );
+}
+
 #[test]
 fn emulated_wave64_mesh_ballot_readlane_lowers_to_wave32() {
     // 64-thread console wave64 mesh shader using ballot (`v_cmp_gt_u32` +
@@ -1816,6 +1826,9 @@ fn emulated_wave64_mesh_ballot_readlane_lowers_to_wave32() {
             Ok(out) => {
                 assert_eq!(&out[..64], &expected[..], "{label}: lowered wave32 MS prim indices mismatch");
                 eprintln!("{label}: wave32 emulated-mesh ballot+readlane 64/64 prims exact");
+                if !warp {
+                    check_emulated_mesh_graphics_pso(&host, &emu);
+                }
             }
             Err(e) => {
                 // Wave64-only hardware rejects WaveSize(32) CS PSOs; WARP runs it.
@@ -1871,6 +1884,9 @@ fn emulated_wave64_mesh_intra_wave_lds_lowers_to_wave32() {
             Ok(out) => {
                 assert_eq!(&out[..64], &expected[..], "{label}: lowered wave32 LDS MS prim indices mismatch");
                 eprintln!("{label}: wave32 emulated-mesh intra-wave LDS 64/64 prims exact");
+                if !warp {
+                    check_emulated_mesh_graphics_pso(&host, &emu);
+                }
             }
             Err(e) => {
                 eprintln!("{label}: skipped wave32 LDS emulated-mesh dispatch: {e}");

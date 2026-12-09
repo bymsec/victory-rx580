@@ -242,6 +242,8 @@ pub fn run(
     list: bool,
     jobs: Option<usize>,
     wave: Option<u32>,
+    target_pascal: bool,
+    target_turing: bool,
 ) -> Result<()> {
     // Dumped shaders and validator reports are game-derived (rule #1).
     if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
@@ -266,10 +268,21 @@ pub fn run(
         victory_shader::emit::set_host_max_wave(lanes);
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
-    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").map_or_else(
-        || host_caps.is_some_and(|(_, rdna)| rdna),
-        |v| v == "1",
-    ));
+    victory_shader::emit::set_host_rdna(if target_pascal || target_turing {
+        false
+    } else {
+        std::env::var_os("VICTORY_HOST_RDNA").map_or_else(
+            || host_caps.is_some_and(|(_, rdna)| rdna),
+            |v| v == "1",
+        )
+    });
+    // `--target-turing` forces native mesh shaders and hardware barycentrics;
+    // `configure_emit()` above would override them from the actual adapter, so
+    // re-assert them here.
+    if target_turing {
+        victory_shader::emit::set_emulate_mesh(false);
+        victory_shader::emit::set_barycentrics_supported(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -750,6 +763,14 @@ fn check(
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+            // A mesh shader lowered to compute (Pascal, no mesh tier) is a
+            // compute module: `CreateGraphicsPipelineState` cannot take it.
+            // The runtime pairs it with a pass-through vertex stage; here the
+            // compute half is what can be created without the title's
+            // graphics state.
+            HwStage::Ms if shader.mesh_emulation.is_some() => {
+                h.emulated_mesh_compute_pipeline(&shader).map(drop)
+            }
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
@@ -991,7 +1012,7 @@ mod tests {
         // SAFETY: no other test in this binary touches the environment.
         unsafe { std::env::set_var("VICTORY_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
         let missing = std::env::temp_dir().join("victory-translate-no-such-dir");
-        let err = super::run(vec![missing], false, false, false, Some(1), None).unwrap_err();
+        let err = super::run(vec![missing], false, false, false, Some(1), None, false, false).unwrap_err();
         // SAFETY: as above; unset so a later test's `run` is not refused.
         unsafe { std::env::remove_var("VICTORY_EMIT_DUMP") };
         assert!(

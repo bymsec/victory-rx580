@@ -8,7 +8,7 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
-use victory_shader::emit::{MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use victory_shader::emit::{bary_producer_gs, barycentrics_supported, ps_needs_bary_gs, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, pascal_bary_on};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1250,17 +1250,42 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+
+        // A pipeline the title makes for triangles whose pixel shader needs
+        // emulated barycentrics (Pascal without SV_Barycentrics) gets a
+        // geometry stage that writes VICTORYBARY / VICTORYV1_* / VICTORYV2_*.
+        let mut bary_gs = None;
+        if rect_gs.is_none()
+            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && pascal_bary_on()
+            && !barycentrics_supported()
+        {
+            let ps = stages.get(1).and_then(|(s, _)| s.translated());
+            let vs = &stages[0].0.translated()?.host.dxil;
+            if let Some(ps_dxil) = ps.map(|t| &t.host.dxil[..]) {
+                if ps_needs_bary_gs(ps_dxil) {
+                    match bary_producer_gs(vs, ps_dxil) {
+                        Ok(Some(gs)) => bary_gs = Some(gs),
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentric geometry stage"),
+                    }
+                }
+            }
+        }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: gs.as_ptr().cast(),
-                    BytecodeLength: gs.len(),
-                }
-            }),
+            GS: rect_gs
+                .as_ref()
+                .or(bary_gs.as_ref())
+                .map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: gs.as_ptr().cast(),
+                        BytecodeLength: gs.len(),
+                    }
+                }),
             BlendState: blend,
             SampleMask: g.sample_mask,
             RasterizerState: rasterizer,
@@ -1284,9 +1309,13 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&Vec<u8>>, is_bary: bool| match gs {
             Some(gs) => super::library::name(
-                "graphics rectangles",
+                if is_bary {
+                    "graphics barycentrics"
+                } else {
+                    "graphics rectangles"
+                },
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
@@ -1310,14 +1339,14 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() {
+        let mut made = make(&desc, &name(rect_gs.as_ref().or(bary_gs.as_ref()), bary_gs.is_some()));
+        if made.is_err() && (rect_gs.is_some() || bary_gs.is_some()) {
             // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
+            tracing::warn!(?shaders, "host pipeline refused with the geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            made = make(&desc, &name(None, false));
         }
         let pso = match made {
             Ok(pso) => pso,

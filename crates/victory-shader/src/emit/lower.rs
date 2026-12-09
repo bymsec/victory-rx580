@@ -173,6 +173,13 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 const GS_ALLOC_REQ: u16 = 9;
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
+/// [`Lower::mesh_prologue`]'s refusal of a native mesh shader whose outputs
+/// still pass the host's 32 KiB at one vertex and primitive per lane. Only
+/// that program is translated once more as software emulation (a compute
+/// pass writing the buffers the pass-through vertex shader reads), so no
+/// shader that translated natively changes.
+pub(super) const MESH_OUTPUT_OVERFLOW: &str =
+    "a mesh shader whose outputs pass the host's 32 KiB at its lane count";
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
 /// before it waits for the waves it overlaps.
 const POPS_PACKER: u16 = 25;
@@ -2267,7 +2274,25 @@ pub fn emulate_mesh() -> bool {
     if let Some(on) = TEST_EMULATE_MESH.get() {
         return on;
     }
-    EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed)
+    EMULATE_MESH_RETRY.get().unwrap_or_else(|| {
+        EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed)
+    })
+}
+
+thread_local! {
+    /// A translation's own `emulate_mesh` setting ([`with_emulate_mesh`]):
+    /// set only for the retry of a mesh shader that does not fit natively.
+    static EMULATE_MESH_RETRY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `translate` with mesh shaders lowered as software emulation,
+/// whatever [`set_emulate_mesh`] says: the translation of a mesh program
+/// refused with [`MESH_OUTPUT_OVERFLOW`] and only of such a program.
+pub(super) fn with_emulate_mesh<R>(translate: impl FnOnce() -> R) -> R {
+    let before = EMULATE_MESH_RETRY.replace(Some(true));
+    let result = translate();
+    EMULATE_MESH_RETRY.set(before);
+    result
 }
 
 pub fn barycentrics_supported() -> bool {
@@ -2365,17 +2390,23 @@ pub fn mesh_oob_cull_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_OOB_CULL").is_none_or(|v| v != "0"))
 }
 
+/// The `VICTORY_PASCAL_BARY` setting as given: emulation is on unless the
+/// value is exactly `0`; unset leaves it on.
+fn pascal_bary_setting(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 /// Whether hosts without hardware `SV_Barycentrics` emulate barycentrics and
 /// `attributeAtVertex` via `VICTORYBARY` + `VICTORYV1_*`/`VICTORYV2_*` inputs
 /// written by the emulated-mesh pass-through VS (credit: GabrieelDuart, `GabeGTA6`
-/// `da2af1f`; `VICTORY_PASCAL_BARY=1`, default OFF).
+/// `da2af1f`; `VICTORY_PASCAL_BARY=0`, default ON).
 pub fn pascal_bary_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_PASCAL_BARY.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PASCAL_BARY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| pascal_bary_setting(std::env::var_os("VICTORY_PASCAL_BARY").as_deref()))
 }
 
 /// `VICTORY_EMU_VS_CULL=1` (off by default): the emulated-mesh pass-through
@@ -2392,16 +2423,19 @@ pub fn emu_vs_cull_on() -> bool {
 /// indexed (one vertex shader run a vertex, not one a corner of every
 /// primitive slot). Turns the host's emulated mesh draw arguments into one
 /// instance of `groups * vertices` ("flat"), which the corner pass-through
-/// shader of the other pipelines reads too. Not with `VICTORY_PASCAL_BARY=1`.
+/// shader of the other pipelines reads too. Not while the host emulates
+/// barycentrics (`VICTORY_PASCAL_BARY` on a host without `SV_Barycentrics`).
 pub fn emu_indexed_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_EMU_INDEXED").is_some_and(|v| v == "1") && !pascal_bary_on()
+        std::env::var_os("VICTORY_EMU_INDEXED").is_some_and(|v| v == "1")
+            && !emulate_pascal_bary()
     })
 }
 
 /// Whether this translation emulates barycentrics via `VICTORYBARY` / `VICTORYV*`
-/// (only when hardware lacks `SV_Barycentrics` and `VICTORY_PASCAL_BARY=1`).
+/// (only when hardware lacks `SV_Barycentrics` and `VICTORY_PASCAL_BARY` is
+/// not `0`).
 fn emulate_pascal_bary() -> bool {
     !barycentrics_supported() && pascal_bary_on()
 }
@@ -3474,7 +3508,7 @@ impl<'a> Lower<'a> {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 if !has_barycentrics() {
                     // On GPUs without hardware barycentrics (RX 580 Polaris / Pascal
-                    // without `VICTORY_PASCAL_BARY=1`), strip redundant `Interp::Weighted`
+                    // with `VICTORY_PASCAL_BARY=0`), strip redundant `Interp::Weighted`
                     // at `first` sites of `Interp::Interpolated` pairs.
                     // `first_halves` (`Interp::Weighted`) paired with an
                     // `Interp::Interpolated` pair would read `SV_Barycentrics`
@@ -7144,12 +7178,15 @@ impl<'a> Lower<'a> {
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
-            // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
-                return Err("a mesh shader whose outputs pass the host's 32 KiB");
+            if !fits(mesh) {
+                // The native output layout cannot be expressed at all. Under
+                // `VICTORY_MESH_OUTPUT_STRICT=1` the experiment refuses it;
+                // otherwise the caller retries this shader as software
+                // emulation (a compute pass), whose outputs go to buffers.
+                if std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
+                    return Err("a mesh shader whose outputs pass the host's 32 KiB");
+                }
+                return Err(MESH_OUTPUT_OVERFLOW);
             }
             self.s.mesh = Some(mesh);
         }
@@ -16215,7 +16252,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 }
 
 /// Builds a pixel-shader-matched pass-through `vs_6_6` for an emulated mesh
-/// pipeline when `VICTORY_PASCAL_BARY=1` is active (port of `GabrieelDuart/GabeGTA6`
+/// pipeline when barycentric emulation is active (port of `GabrieelDuart/GabeGTA6`
 /// `da2af1f` adapted to `MESH_EMU_SPACE` scratch layout).
 ///
 /// Returns `Ok(None)` when `ps_dxil`'s input signature does not declare
@@ -16516,6 +16553,40 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn pascal_barycentrics_default_on_with_env_opt_out() {
+        use std::ffi::OsStr;
+        let setting = |value: &str| super::pascal_bary_setting(Some(OsStr::new(value)));
+        assert!(super::pascal_bary_setting(None), "unset must leave emulation on");
+        assert!(setting("1"));
+        assert!(setting(""));
+        assert!(setting("00"), "only the exact value 0 opts out");
+        assert!(!setting("0"), "VICTORY_PASCAL_BARY=0 must opt out");
+    }
+
+    #[test]
+    fn barycentric_emulation_needs_an_unsupported_host_and_the_switch() {
+        let bary = super::TEST_BARYCENTRICS.replace(Some(false));
+        let pascal = super::TEST_PASCAL_BARY.replace(Some(true));
+        assert!(
+            super::emulate_pascal_bary(),
+            "a host without SV_Barycentrics emulates by default"
+        );
+        super::TEST_PASCAL_BARY.set(Some(false));
+        assert!(
+            !super::emulate_pascal_bary(),
+            "VICTORY_PASCAL_BARY=0 opts out"
+        );
+        super::TEST_PASCAL_BARY.set(Some(true));
+        super::TEST_BARYCENTRICS.set(Some(true));
+        assert!(
+            !super::emulate_pascal_bary(),
+            "a host with SV_Barycentrics needs no emulation"
+        );
+        super::TEST_BARYCENTRICS.set(bary);
+        super::TEST_PASCAL_BARY.set(pascal);
+    }
 
     #[test]
     fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {

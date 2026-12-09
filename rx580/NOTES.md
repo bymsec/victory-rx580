@@ -43,7 +43,7 @@ The skip groups (`rx580/skip`) hold shader hashes only. Where they came from: th
 
 ## Running it
 
-`rx580/run_rx580.ps1` has all the settings used in the last test (PowerShell, not as administrator). Build first, put `D3D12Core.dll` in a `D3D12` folder next to `victory.exe`, then:
+`rx580/run_rx580.ps1` has all the settings used in the last test (PowerShell, not as administrator). Build first, run `cargo xtask agility` to stage the pinned Agility SDK runtime and license files beside `victory.exe`, then:
 
 ```powershell
 .\rx580\run_rx580.ps1 -GameDir D:\path\to\game

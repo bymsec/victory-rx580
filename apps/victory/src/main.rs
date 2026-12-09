@@ -95,6 +95,14 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate for a Pascal host without native mesh shaders or
+        /// SV_Barycentrics, using the wave32 mesh and barycentric emulation paths.
+        #[arg(long)]
+        target_pascal: bool,
+        /// Translate for a Turing+/Ampere host with native mesh shaders and
+        /// SV_Barycentrics, bypassing the compute emulation and GS producer paths.
+        #[arg(long)]
+        target_turing: bool,
         /// Warm the run's shader cache: a file of shader hashes (the 16
         /// hex digits a run's log names a shader by, anywhere in a line);
         /// the containers with those hashes are translated into the
@@ -212,20 +220,41 @@ fn main() -> Result<()> {
             list,
             jobs,
             warm,
+            target_pascal,
+            target_turing,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_view_heap_limit(n);
             }
-            let wave = translate::host_wave::select(
-                std::env::var("VICTORY_HOST_WAVE").ok().as_deref(),
-                std::env::var("VICTORY_HOST_MAX_WAVE").ok().as_deref(),
-                |message| eprintln!("{message}"),
-            );
+            let wave = if target_pascal {
+                victory_shader::emit::set_host_min_wave(32);
+                victory_shader::emit::set_emulate_mesh(true);
+                victory_shader::emit::set_barycentrics_supported(false);
+                victory_shader::emit::set_host_rdna(false);
+                println!("target host   Pascal wave32; mesh emulation; no hardware barycentrics");
+                Some(32)
+            } else if target_turing {
+                victory_shader::emit::set_emulate_mesh(false);
+                victory_shader::emit::set_barycentrics_supported(true);
+                victory_shader::emit::set_host_rdna(false);
+                println!("target host   Turing/Ampere; native mesh shaders; hardware barycentrics");
+                translate::host_wave::select(
+                    std::env::var("VICTORY_HOST_WAVE").ok().as_deref(),
+                    std::env::var("VICTORY_HOST_MAX_WAVE").ok().as_deref(),
+                    |message| eprintln!("{message}"),
+                )
+            } else {
+                translate::host_wave::select(
+                    std::env::var("VICTORY_HOST_WAVE").ok().as_deref(),
+                    std::env::var("VICTORY_HOST_MAX_WAVE").ok().as_deref(),
+                    |message| eprintln!("{message}"),
+                )
+            };
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs, wave);
             }
-            translate::run(paths, validate, pipelines, list, jobs, wave)
+            translate::run(paths, validate, pipelines, list, jobs, wave, target_pascal, target_turing)
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]

@@ -3326,7 +3326,7 @@ impl State {
                     once!(width, height, depth, "wave scratch exceeds the per-dispatch limit");
                     return false;
                 };
-                let Some(buffer) = crate::host::host().and_then(|host| host.uav_buffer(bytes.max(4))) else {
+                let Some((_buffer, gpu)) = list.wave_scratch(bytes.max(4)) else {
                     return false;
                 };
                 let has_grid_words = stage.user_data.is_some()
@@ -3341,9 +3341,6 @@ impl State {
                 if !has_grid_words {
                     return false;
                 }
-                list.keep(&buffer);
-                // SAFETY: live D3D12 resource kept alive by `list`.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
                 match target {
                     BindTarget::Immediate { dst_compute } => {
                         if !self.state_cache.hit_or_set_root(*dst_compute, param, CachedRoot::Uav(gpu)) {

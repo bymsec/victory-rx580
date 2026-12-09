@@ -1,0 +1,424 @@
+Build status for GTX 1050 — 2026-12-07
+
+Artifact (current working tree, re-checked 2026-12-07 17:14:18)
+  target/release/victory.exe
+  Size: 14,269,952 bytes
+  SHA-256: BC5B954D452AA121F8A7558FA2C434182B7E305D650D53B3FF51484BA84FE681
+  Superseded artifacts:
+    14:33 205D4EBDC5B3A20B0A824CBD9CE0794FD07FFF78BA354D2958FD61D6BFE368AE
+           2026-12-06; 14,264,320 bytes; produced the earlier mesh PSO reruns
+           and the 327-test library run. Same source as BC5B, byte-different
+           PE metadata only; all final measurements were replayed with BC5B.
+    13:58  E0B9DCA47903322CD5ECF75680466CCBF0B1F991AE30A80B00E6BCAF8B2AA1CE
+           (same source; first full emulated-mesh PSO run, cold driver cache)
+    13:52  E30406B403EEAC164BCF579A7B8574C65143C5601A5896F9C5E275805749F236
+           (harness routed emulated Ms to a compute PSO, but the root signature
+            lacked the space2 mesh-emulation parameters: E_INVALIDARG)
+    13:13  C984ABFC59661573B4B309FAB6D9D7CA719DB0A1F32C148169F9A734D00417D3
+           CBCE9654F2F46F6B91714CDE7923ED9A5FCC0AB7719766851A2545725D098A82
+    12:18  633C9CD833518ABAA6EB68EE75AE1D2B914D6A90C1C90096F0257E378F42AFF7
+    unfixed 9D8D20C7FD776FB9D0031EA9B95222F287102E5D649D9BC652100595CC02CE86
+
+Result
+  Compiled successfully. Both mesh-wave64 lowering tests now pass on the physical
+  GTX 1050. Re-checked on the current tree after an external main.rs change:
+  4/4 emulated-mesh tests pass, with 64/64 exact prims for LDS and for
+  ballot+readlane. This build is STILL NOT validated as playable: no game was
+  launched, and no visual/texture-rendering validation was performed.
+
+Final offline result with BC5B954D... (2026-12-07)
+  Full Pascal pipeline run, emulation barycentrique active par défaut:
+    26,084 / 26,084 programs translated
+    14,247 / 14,247 VS/PS emitted, validated, PSO created
+     2,682 /  2,682 CS  emitted, validated, PSO created
+     8,765 /  8,765 mesh emitted, validated, PSO created
+    25,694 PSO; 0 "pipeline:", 0 "validator:", 0 "greater than 32768"
+  Log: target/gtx1050-mesh-pipeline-bary-default-final2.txt
+  The 195 legacy Gs resource-tracking refusals remain, counted and visible.
+  The 71 native-mesh size errors are handled by an automatic per-shader
+  fallback to emulated mesh (see "Native mesh output-size fallback" below).
+  This is still offline validation only: no frame was drawn.
+
+Working tree (uncommitted changes preserved; snapshot 2026-12-07)
+  M  apps/victory/src/agility.rs
+  M  apps/victory/src/main.rs
+  M  apps/victory/src/translate.rs
+  M  crates/victory-gpu/src/draw.rs
+  M  crates/victory-gpu/src/host.rs
+  M  crates/victory-gpu/src/shader_cache.rs
+  M  crates/victory-shader/src/emit/host.rs
+  M  crates/victory-shader/src/emit/lower.rs
+  M  crates/victory-shader/src/emit/mod.rs
+  M  crates/victory-shader/src/emit/wave64_tests.rs
+  M  crates/victory-shader/src/io.rs
+  M  crates/victory-shader/src/lib.rs
+  M  rx580/NOTES.md
+  M  xtask/src/main.rs
+  A  xtask/agility.ps1
+  A  xtask/src/agility.rs
+  ?? target-arena/        (QODER wave-scratch arena artifacts)
+  ?? BUILD-STATUS-GTX1050.txt
+  HEAD: 82b4aad
+  No commit, no push. stash@{0} (baseline-20261206-fps-campaign) kept.
+
+External change (present before this refresh, preserved unchanged)
+  apps/victory/src/main.rs adds `play --target-pascal`: when set, it forces
+  host min wave 32, enables mesh emulation and disables barycentrics support,
+  instead of selecting from VICTORY_HOST_WAVE / VICTORY_HOST_MAX_WAVE.
+  This change was already present and built when this report was refreshed.
+  `cargo build --release -p victory` reported the artifact up to date (0.2 s)
+  with the then-current SHA-256 (CBCE...). It does not modify the
+  shader-crate fix. The flag itself has not been exercised against a game.
+
+Trace: why the guest LDS write "seemed missing"
+  Source guest words (synthetic, from the test):
+    v_lshlrev_b32 v1, 2, v0        ; v1 = v0 * 4
+    ds_write_b32  v1, v0           ; lds[v0] = v0
+    v_xor_b32     v2, 32, v0       ; v2 = v0 ^ 32
+    v_lshlrev_b32 v2, 2, v2        ; v2 = (v0 ^ 32) * 4
+    ds_read_b32   v9, v2           ; v9 = lds[v0 ^ 32]
+
+  Preserved pre-fix dump: target/wave64-lds.txt (kept unchanged, 2026-12-05 23:33)
+    - %18 = waveReadLaneFirst(atomicrmw add lds[counter], ...) + waveGetLaneIndex
+      is the flat console thread id and is used for the output primitive slot.
+    - The guest ds_write_b32 is present, but lowered as:
+          store i32 0, @lds[0]
+      and the guest ds_read_b32 as:
+          load i32, @lds[32]
+    So the write was never dropped: it wrote value 0 to slot 0, because the
+    guest input v0 was 0.
+
+  Root cause
+    io.rs, StageIo::Ms branch, bound only:
+      (Reg::V(5), Input::MeshGroup)
+      (Reg::S(3), Input::MergedWaveInfo)
+    v0 (the thread's index in the group, used as vertex/primitive index by a
+    console mesh shader) was unbound, so it fell back to the generic
+    "unwritten VGPR reads as 0" rule.
+
+  Independent ballot + v_readlane analysis
+    Preserved pre-fix dump: target/wave64-readlane.txt (kept unchanged)
+    - %24 = flat & 63 is the console lane; waveActiveBallot(true) is stored to
+      LDS at wave*2 + lane/32, then reloaded after a barrier. The cross-half
+      exchange itself is correct.
+    - v_readlane lane 40 lowers to: if (%24 == 40) store 0 to the scratch slot;
+      then all lanes read it. v_readlane lane 5 does the same.
+    - Those stores wrote 0 instead of v0, so the shifted fields were 0.
+    The readlane protocol is sound; only the value written (v0) was wrong.
+    The same missing v0 binding caused both failures.
+
+Fix (experimental copy only)
+  crates/victory-shader/src/io.rs, StageIo::Ms branch:
+      (Reg::V(0), Input::ThreadIdInGroup(0))
+  A console mesh shader is compute-shaped: v0 is its thread index in the group,
+  as it is for a compute shader. No other lowering was changed and no assertion
+  or expected value was modified.
+  crates/victory-shader/src/lib.rs: TRANSLATOR_VERSION 3 -> 4, so cached
+  translations made by the unfixed build are not reused.
+
+Commands and results (GTX 1050 2 GB, physical D3D12 hardware)
+  cargo test --release -p victory-shader --lib --no-run
+    -> exit 0
+
+  <release test exe> emit::wave64_tests::emulated_wave64_mesh_intra_wave_lds_lowers_to_wave32 \
+      --exact --nocapture --test-threads=1
+    -> exit 0; 1 passed, 0 failed
+    -> stderr: hardware: wave32 emulated-mesh intra-wave LDS 64/64 prims exact
+    -> WARP: skipped wave32 LDS emulated-mesh dispatch: "Parametre incorrect"
+
+  <release test exe> emit::wave64_tests::emulated_wave64_mesh_ballot_readlane_lowers_to_wave32 \
+      --exact --nocapture --test-threads=1
+    -> exit 0; 1 passed, 0 failed
+    -> stderr: hardware: wave32 emulated-mesh ballot+readlane 64/64 prims exact
+    -> WARP: skipped wave32 emulated-mesh dispatch: "Parametre incorrect"
+
+  <release test exe> emulated_wave64_mesh_ --nocapture --test-threads=1
+    -> exit 0; 4 passed, 0 failed (LDS, ballot/readlane, divergent branch, lane id)
+
+  cargo test -p victory-shader --lib
+    -> exit 0; 327 passed, 0 failed, 4 ignored (328 s)
+    -> includes the Pascal barycentrics translation test
+    -> historical (2026-12-06); the final tree gives 329 passed, 4 ignored,
+       see "Mesh library tests" below
+
+  cargo build --release -p victory
+    -> exit 0 (no recompile needed); artifact unchanged
+    -> SHA-256: 633C9CD833518ABAA6EB68EE75AE1D2B914D6A90C1C90096F0257E378F42AFF7
+    -> this was the 12:18 build; see "Re-validation" below for the current one
+
+Re-validation after the external main.rs change (2026-12-06, current tree)
+  cargo test -p victory-shader --lib emulated_wave64_mesh \
+      -- --nocapture --test-threads=1
+    -> exit 0; 4 passed, 0 failed
+    -> hardware: wave32 emulated-mesh ballot+readlane 64/64 prims exact
+    -> hardware: wave32 emulated-mesh intra-wave LDS 64/64 prims exact
+    -> WARP: skipped, "Parametre incorrect"
+
+  cargo build --release -p victory
+    -> exit 0; up to date, no recompile (0.2 s)
+    -> SHA-256: CBCE9654F2F46F6B91714CDE7923ED9A5FCC0AB7719766851A2545725D098A82
+    -> historical snapshot; superseded by 205D4EBD... then BC5B954D... (final
+       section above and "Final offline result" below)
+
+Dumps
+  target/wave64-lds.dxil, wave64-lds.txt, wave64-readlane.dxil,
+  wave64-readlane.txt are preserved unchanged. They are PRE-fix evidence;
+  the post-fix proof is the physical-GPU execution above (64/64 exact).
+  They were not regenerated, so they still show the v0 = 0 pattern.
+
+Risks and limits
+  - The upstream fork documents testing only on RX 580 8 GB / 32 GB RAM, warns of
+    possible GPU hangs, and says 16 GB RAM is insufficient for its typical workload.
+  - The user's GTX 1050 2 GB / 16 GB machine is outside the tested configuration.
+  - WARP still refuses these emulated-mesh dispatches ("Parametre incorrect"),
+    as before; the exact results come from the physical GPU.
+  - Correct mesh primitive indexing and intra-wave LDS values are a prerequisite
+    for correct textured mesh output, but no in-game rendering was observed.
+    No claim is made that textures now render correctly in the game.
+  - No game was launched. Installed darner.exe, game_scarlett_master.exe and
+    settings.xml hashes were verified unchanged; no driver or system setting
+    was modified; rx580/run_rx580.ps1 was not used.
+
+This is a source build artifact for further development only. It is not a
+recommended replacement for the installed Americas/Darner runner.
+
+Related installed Darner status (unchanged; not produced by this source build)
+  - Existing measured reference: 2.90 median world FPS over 241 s, 50 samples,
+    per the repository README and Mesures/comparatif.csv.
+  - Existing profile: Series S, 540p internal / 1080p output, textures 512 MB,
+    target reserve 768 MB, DLSS/frame generation/ray tracing off, relay on.
+  - Existing memory observation: ~2,184 MB on-card (budget ~1,504 MB), ~4,072 MB
+    shared GPU memory, ~29.2 GB system commit of 33.3 GB.
+  - A previous res540tex768 trial was refused by Tester-Leviers.ps1 before launch
+    (only 478 MB VRAM free vs 1,000 MB threshold). No game was started then or now.
+
+Follow-up — Pascal-targeted shader audit (2026-12-06)
+
+Correction to the initial offline scan
+  The first `translate --validate` run did not use --pipelines, so it did not
+  query the GTX 1050 or configure mesh emulation. Its 71 rejected mesh outputs
+  described native mesh DXIL, not the Pascal fallback path. Do not treat those
+  71 as runtime failures for this card.
+  These 71 are now handled on the native path too, by an automatic per-shader
+  fallback to emulated mesh; see "Native mesh output-size fallback" below.
+
+Diagnostic improvement
+  apps/victory/src/main.rs and apps/victory/src/translate.rs now provide
+  `victory translate --target-pascal`. It explicitly selects wave32, software
+  mesh emulation, no hardware SV_Barycentrics, and non-RDNA translation even
+  when VICTORY_HOST_RDNA=1 is present. This affects offline translation only;
+  it does not change `victory run` or installed Americas/Darner.
+
+Pascal-targeted full scan
+  Command:
+    $env:VICTORY_PASCAL_BARY='1'
+    victory.exe translate --validate --target-pascal --jobs 2 'C:\Jeux\GTA 6\shaders.rpf'
+  Report: target/gtx1050-pascal-shader-translation.txt
+  Result: 26,084 programs translated; 14,247 VS/PS, 2,682 CS, and 8,765 mesh
+  outputs validated; 0 mesh-output-size validation failures (the earlier 71
+  disappeared under the Pascal emulation target).
+  Remaining: 195 resource-tracking refusals, all sampled examples are legacy
+  Gs geometry programs. Victory keeps geometry/tessellation containers without
+  translating them to host pipelines. Whether any such program is used by the
+  live game is not established; no speculative SGPR pointer mapping was added.
+
+Targeted regression check
+  PowerShell environment:
+    $env:VICTORY_HOST_RDNA='1'
+    $env:VICTORY_PASCAL_BARY='1'
+    $env:VICTORY_TRANSLATE_ONLY='e7f6ba5d1754ea8c'
+  Command:
+    .\target\release\victory.exe translate --validate --target-pascal --jobs 1 'C:\Jeux\GTA 6\shaders.rpf'
+  Result: the formerly native-size-rejected `MS_VS_PedTransform_Decals` shader
+  translated and validated 1/1 for Pascal emulation; RDNA override was ignored.
+Host pipeline creation limitation
+  `translate --pipelines` failed before producing host caps with:
+    La configuration de la version du kit de développement D3D12 du fichier
+    exécutable hôte est non valide.
+  Therefore the offline DXIL validation did not create D3D12 PSOs on the GTX
+  1050. This needs separate diagnosis before claiming host-pipeline or visual
+  correctness.
+  RESOLVED for the current build: loading the Agility SDK D3D12Core.dll from
+  target/release/D3D12 fixes the host-cap query, and the emulated-mesh compute
+  PSO now creates (see "Emulated-mesh host PSO fix" below). This does not prove
+  a frame draws or that rendering is correct.
+
+Latest CLI build
+  `cargo test --release -p victory` -> 26 passed, 0 failed.
+  `cargo build --release -p victory` -> exit 0.
+  target/release/victory.exe SHA-256:
+    C984ABFC59661573B4B309FAB6D9D7CA719DB0A1F32C148169F9A734D00417D3
+  (Superseded by the hashes above; the 26-test result is unchanged by the
+  shader-crate PSO helper, which is covered by the mesh tests below.)
+
+No game was launched. No game/launcher files, driver, or system settings were
+changed. No FPS or visual improvement is claimed from this offline audit.
+
+
+Emulated-mesh host PSO fix (2026-12-06, after the audit above)
+
+Symptom
+  With `--pipelines`, a translated mesh shader lowered to compute
+  (MS_VS_PedTransform_Decals, #e7f6ba5d1754ea8c) still failed:
+    pipeline: Parametre incorrect. (E_INVALIDARG)
+  even after `check()` stopped sending the compute module to
+  CreateGraphicsPipelineState (the mesh path).
+
+Root cause (measured, not inferred)
+  The translated module declares, besides its stage bindings:
+    cbuffer  (4 dwords) in space2, register b0   -> mesh-emulation control block
+    UAV      in space2, register u0              -> output scratch
+    UAV      in space2, register u1              -> metadata scratch
+  (dxc -dumpbin of the emitted module: CB0 cb0,space2; U0 u0,space2;
+  U1 u1,space2). `root_signature_for` only described the stages' own user data
+  and root views, so space2 b0/u0/u1 had no root parameter and
+  CreateComputePipelineState refused the PSO with E_INVALIDARG.
+
+Fix (offline harness only; no assertion or expected output changed)
+  crates/victory-shader/src/emit/host.rs
+    - new private `root_signature_for_with(stages, extra)`; the existing
+      `root_signature_for` now calls it with an empty slice, so its behavior is
+      unchanged;
+    - new `emulated_mesh_compute_pipeline(ms)` appends exactly the three
+      parameters declared by the runtime's EmulatedMeshPipeline
+      (crates/victory-gpu/src/pipeline/host.rs, ~826-861): 32-bit constants
+      b0 space2 x4, UAV u0 space2 and UAV u1 space2, both DATA_VOLATILE,
+      visibility ALL; then creates the compute PSO.
+  apps/victory/src/translate.rs
+    - `check()` routes an emulated Ms module to
+      `emulated_mesh_compute_pipeline` instead of `mesh_pipeline` (a compute
+      module cannot be passed to CreateGraphicsPipelineState).
+
+Commands and results (physical GTX 1050, 2 GB, Windows 11)
+  Single formerly-failing shader:
+    VICTORY_TRANSLATE_ONLY=e7f6ba5d1754ea8c
+    victory.exe translate --pipelines --validate --list --jobs 1 \
+        --target-pascal "C:\Jeux\GTA 6\shaders.rpf"
+    -> exit 0; 1 emitted, 1 validated, 1 pipeline created
+       logs: target/gtx1050-mesh-pipeline-pascal-fixed2.txt (E0B9)
+             target/gtx1050-mesh-pipeline-final-check.txt (205D, final artifact)
+    Same without --target-pascal -> same 1/1/1 result
+       log: target/gtx1050-mesh-pipeline-auto-fixed2.txt
+    (Before this fix the same run printed "Parametre incorrect." and
+    0 pipelines: target/gtx1050-mesh-pipeline-pascal-fixed.txt.)
+
+  Sample of 200 mesh shaders spread through the inventory:
+    -> 200/200 validated, 200/200 pipelines, 22 s
+       log: target/gtx1050-mesh-pipeline-sample200.txt
+
+  All 8,765 mesh shaders (batches of 1,000, VICTORY_TRANSLATE_ONLY filters):
+    -> 8,765/8,765 emitted, 8,765/8,765 validated, 8,765/8,765 pipelines,
+       0 "pipeline:" and 0 "validator:" errors
+       cold run: 12 min 16 s, log target/gtx1050-mesh-pipeline-all.txt
+       final artifact 205D rerun: 8,765 validated / 8,765 pipelines, 2 min 14 s,
+         log target/gtx1050-mesh-pipeline-all-final-raw.txt (verbatim lines)
+       The timing difference is attributed to the driver's shader cache (not
+       cleared to verify); both runs create every PSO. Each batch ran in its
+       own process, --jobs 1, no game process, no game file touched. Free RAM:
+       7.39 GB before the cold run, 4.40 GB before the final rerun.
+
+  Mesh library tests (final tree, instrumentation reverted):
+    cargo test --release -p victory-shader --lib --no-run -> exit 0
+    <test exe> emulated_wave64_mesh --test-threads=1
+    -> exit 0; 4 passed, 0 failed
+    cargo test --release -p victory-shader --lib   (final tree, BC5B)
+    -> exit 0; 329 passed, 0 failed, 4 ignored (459.38 s)
+       The previous tree gave 327 passed; the two new tests are
+       pascal_barycentrics_default_on_with_env_opt_out and
+       barycentric_emulation_needs_an_unsupported_host_and_the_switch.
+       log: target/gtx1050-victory-shader-lib-final2.txt
+    A temporary marker-instrumented run (markers removed afterwards; this shell
+    does not surface the tests' eprintln output) recorded:
+      hardware: dispatch ok, 64/64 exact
+      hardware: graphics PSO ok
+      WARP: dispatch error: Parametre incorrect.
+    The "64/64 exact" marker is written after the 64-slot assert_eq; the
+    graphics marker after the pass-through PSO is created.
+
+  Full Pascal pipeline run with BC5B (2026-12-07):
+    victory.exe translate --pipelines --validate --list --jobs 2
+        --target-pascal "C:\Jeux\GTA 6\shaders.rpf"
+    -> 26,084 programs; 14,247 VS/PS + 2,682 CS + 8,765 mesh all validated,
+       25,694 PSO, 0 "pipeline:", 0 "validator:", 0 "greater than 32768";
+       195 Gs refusals remain
+       log: target/gtx1050-mesh-pipeline-bary-default-final2.txt
+
+What this proves and does not prove
+  Proves: on the GTX 1050, the translated emulated-mesh module plus a root
+  signature carrying the runtime's space2 control/scratch parameters reaches a
+  D3D12 compute PSO for every one of the 8,765 mesh programs.
+  Does not prove: that the runtime's full graphics pipeline (pass-through VS,
+  title PS/raster/blend state, descriptor heaps) is accepted in the game, that
+  a frame draws, or that the textured output is correct. No game was launched.
+
+Native mesh output-size fallback (2026-12-07)
+  Symptom: without --pipelines/--target-pascal, 71 mesh programs emitted native
+  mesh DXIL larger than the 32,768-byte vertex+primitive output limit and were
+  rejected by dxil.dll.
+  Fix (crates/victory-shader/src/emit/lower.rs, emit/mod.rs):
+    - Lower::mesh_prologue returns MESH_OUTPUT_OVERFLOW when the native output
+      does not fit the host wave width.
+    - emit::translate / emit_with_retries retry that single program with
+      lower::with_emulate_mesh (thread-local, scoped), which forces compute
+      emulation for the duration of that translation. Other shaders are
+      unchanged.
+    - VICTORY_MESH_OUTPUT_STRICT=1 keeps the explicit refusal for experiments.
+  Evidence:
+    target/gtx1050-native-mesh-fallback-all-final.txt
+      -> 8,765 / 8,765 mesh validated, 0 "greater than 32768"
+    target/gtx1050-native-mesh-fallback-finalbinary.txt  (BC5B, 2026-12-07)
+      -> 26,084 programs; 14,247 VS/PS + 2,682 CS + 8,765 mesh all validated;
+         0 "greater than 32768", 0 "validator:"; 195 Gs refusals counted
+    Targeted MS_VS_PedTransform_Decals #e7f6ba5d1754ea8c without --pipelines
+    or --target-pascal -> 1 emitted, 1 validated through the fallback
+      target/gtx1050-mesh-fallback-targeted-newbinary.txt
+  The fallback changes the emitted module to emulated compute; it does not
+  delete the error or turn a failed validation into a success.
+
+VICTORY_PASCAL_BARY default-on (2026-12-07)
+  - On a host without SV_Barycentrics, emulation is ON when the variable is
+    unset, "1", "" or "00"; only the exact value "0" opts out.
+  - lower::emu_indexed_on() now tests !emulate_pascal_bary(), so indexed
+    emulation is refused whenever barycentric emulation is active.
+  - victory-gpu shader_cache.rs adds the marker "VICTORY_PASCAL_BARY=1" to
+    the cache key when pascal_bary_on() && !barycentrics_supported(), outside
+    the wave32/mesh block, so stale translations are not reused.
+  - Runtime proof on the physical GTX 1050, no environment override:
+      victory warm --limit 1
+      -> mesh_supported=false emulate_mesh=true barycentrics_supported=false
+         pascal_bary=true; adapter NVIDIA GeForce GTX 1050
+      target/gtx1050-warm-runtime-default-bary.txt
+  - The launcher Lancer-Victory-540.cmd already forces VICTORY_PASCAL_BARY=1,
+    so in-game behavior is unchanged; the new default only matters when the
+    variable is absent.
+  - Coupling risk, documented not masked: the pass-through VS that writes
+    VICTORYBARY is built only for an emulated-mesh pipeline
+    (crates/victory-gpu/src/pipeline/host.rs). A PS carrying VICTORYBARY paired
+    with a non-mesh VS would be inconsistent; this case has not been observed.
+
+Remaining known gaps (unchanged)
+  - The 71 "vertex plus primitive output size > 32768" errors of the native
+    path are now handled by the per-shader emulated-mesh fallback above; the
+    full native run reports 0 such errors. They were never runtime failures on
+    this card, which has no mesh-shader tier, and they are not hidden: a strict
+    mode (VICTORY_MESH_OUTPUT_STRICT=1) still refuses them.
+  - 195 geometry programs (13 distinct GS_VoxelizeGeneric_* names, 195 distinct
+    container hashes) still report "resources: an address in an SGPR that is no
+    root parameter" at 0x44, where the sample does
+    s_load_dword s0, s[0:1], 0x0000b8 before its MSG_GS emits (145
+    instructions). The programs translate, but their resources are not tracked.
+    No speculative SGPR-to-root-parameter mapping was added.
+    Runtime-use check (2026-12-07): the title's pipeline books contain 83,562
+    pipelines (Victory) and 88,569 (Darner), none with a geometry stage; their
+    referenced shaders (19,104 / 19,108 entries) include no Gs stage either,
+    and none of the 195 hashes appears in the analysed runtime log. The
+    programs are therefore not observed in any created pipeline, but that does
+    not prove the live title never reaches a voxelization path that uses them.
+  - VICTORY_PASCAL_BARY now defaults ON on a host without SV_Barycentrics,
+    with exact "=0" opt-out; runtime evidence is in the default-on section
+    above. The launcher already forced "=1". The pass-through VS / VICTORYBARY
+    coupling is documented above as an unobserved risk.
+
+
+
+
