@@ -5957,12 +5957,17 @@ impl State {
     /// Whether half-rate shadow-map updates (`@half_shadow=1`, startup default
     /// `VICTORY_HALF_SHADOW=1`, default OFF) skip this draw on odd frames when
     /// only a square depth-only shadow map (`width == height >= 256`) is bound.
+    /// `VICTORY_NO_SHADOW=1` (default OFF) skips such draws on every frame:
+    /// shadow maps are never rendered into (carte-blanche weak hosts; the
+    /// main pass is untouched, characters and walls still draw).
     /// CREDITS: spoffer/larp-gtx-edition commit e97fe39 (Ozan Balci, GPL-3).
     fn skip_half_shadow(&self) -> bool {
-        if !crate::live_off!(crate::switch::LiveFlag::HalfShadow, "VICTORY_HALF_SHADOW") {
+        static NO_SHADOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let every = *NO_SHADOW.get_or_init(|| std::env::var_os("VICTORY_NO_SHADOW").is_some_and(|v| v == "1"));
+        if !every && !crate::live_off!(crate::switch::LiveFlag::HalfShadow, "VICTORY_HALF_SHADOW") {
             return false;
         }
-        if (crate::frame::current() & 1) == 0 || !self.targets.is_empty() || self.depth == 0 {
+        if !every && (crate::frame::current() & 1) == 0 || !self.targets.is_empty() || self.depth == 0 {
             return false;
         }
         let Some(texture) = crate::resource::host_resource(self.depth as This) else {
