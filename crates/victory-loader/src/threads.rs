@@ -26,6 +26,34 @@ struct Mapped {
 /// Every title image we mapped, in load order.
 static IMAGES: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
 
+/// Flush-to-zero + denormals-are-zero (`MXCSR |= 0x8040`) for every attached
+/// thread (`VICTORY_DENORMALS`, default ON). Lock-free so `DLL_THREAD_ATTACH`
+/// never touches Rust `std`/TLS or the allocator.
+#[cfg(target_arch = "x86_64")]
+static DENORMALS_FTZ_DAZ: AtomicBool = AtomicBool::new(true);
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn set_denormals_ftz_daz(on: bool) {
+    DENORMALS_FTZ_DAZ.store(on, Ordering::Relaxed);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn apply_denormals_ftz_daz() {
+    if !DENORMALS_FTZ_DAZ.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: SSE2 `stmxcsr`/`ldmxcsr` with FTZ|DAZ (`0x8040`) is valid on all x86-64 CPUs.
+    unsafe {
+        let mut csr: u32 = 0;
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+        if (csr & 0x8040) != 0x8040 {
+            csr |= 0x8040;
+            core::arch::asm!("ldmxcsr [{}]", in(reg) &csr, options(nostack, preserves_flags));
+        }
+    }
+}
+
 fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -252,6 +280,12 @@ static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_
 unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return;
+    }
+    // Windows initializes each new thread with default MXCSR (0x1F80), so apply
+    // FTZ|DAZ on every thread attach before any Rust std/TLS or title code runs.
+    #[cfg(target_arch = "x86_64")]
+    if reason == DLL_THREAD_ATTACH {
+        apply_denormals_ftz_daz();
     }
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process

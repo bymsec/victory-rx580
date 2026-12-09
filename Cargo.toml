@@ -70,9 +70,11 @@ undocumented_unsafe_blocks = "allow"
 opt-level = 2
 
 [profile.release]
+opt-level = 3
 debug = "line-tables-only"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+overflow-checks = false
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
