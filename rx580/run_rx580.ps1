@@ -14,6 +14,7 @@ param(
     [switch]$Sound,          # audio decoding is off by default
     [switch]$SunShadow,      # sun shadows are off by default
     [switch]$KeepQuality,    # no LOD / shadow / effect cuts
+    [switch]$NoIndexedMesh,  # revert emulated mesh draws to un-indexed corner mode (for A/B)
     [int]$Fg = 0,            # 2 or 3: frame generation on a second GPU (Intel iGPU); the menu's Frame generation item switches it while running
     [switch]$NoMenu,         # do not start the mod menu (Numpad 0 shows and hides it)
     [double]$MaxGB = 27,     # the game is closed above this much private memory
@@ -37,6 +38,9 @@ $settings = @{
     RELAY = '1'; CARD_STEPS = '2'; FILL_TITLE = '1'; WIDE_BACK = '1'; CARD_REHASH_RUNS = '1'; JOIN_COPIES = '1'
     INDIRECT_WINDOW = '1'; RELAY_COPY = '1'; PLACED_ORDER = '1'; INDIRECT_BATCH = '2'; MESH_BATCH = '8'; MESH_SLOT_MB = '32'; JOIN_PARTS = '16'
     CARD_AWAKE = '0'
+    # Polaris emulated-mesh fast path: indexed draws + dense f16 scratch (EMU_PACK) + wave64 ballot compaction (EMU_COMPACT)
+    EMU_INDEXED = $(if ($NoIndexedMesh) { '0' } else { '1' })
+    EMU_VS_CULL = $(if ($NoIndexedMesh) { '0' } else { '1' })
     # 6 core CPU
     MAP_THREADS = '1'; TITLE_HIGHEST = '-1'; THIN = '1'; THIN_THREADS = '4'; LAND_THREADS = '2'; PIPELINE_BOOK = '1'
 }

@@ -400,7 +400,13 @@ void mean() {
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    // Cap sky/far area weight under @ambient_safe=1 (ported from Larp-Fall v2.2):
+    // sky cells seen through indoor windows at z=1000 m otherwise get p.z^2 = 1e6
+    // and flood dark rooms with outdoor sky radiance.
+    float area_w = ((probe & 2u) != 0u)
+        ? ((p.z >= 200.0) ? 0.02 : min(p.z * p.z, 25.0))
+        : (p.z * p.z);
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, area_w);
 }
 #endif
 
@@ -498,14 +504,23 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    bool safe_mode = (probe & 2u) != 0u;
+    float room_luma = dot(cells[CELLS].rgb, LUMA);
+    float local_luma = dot(seen_there, LUMA);
+    // Under @ambient_safe=1 (ported from Larp-Fall v2.1), clamp near-camera air
+    // to the darker of room vs local radiance with quadratic depth falloff so
+    // sunny windows do not fill interiors with milky fog.
+    float base_luma = safe_mode
+        ? lerp(min(room_luma, local_luma), local_luma, far * far)
+        : lerp(room_luma, local_luma, far);
+    float cap = air * base_luma;
     float3 c = scattered[at];
-    if ((probe & 2u) != 0u && bad3(c)) {
+    if (safe_mode && bad3(c)) {
         scattered[at] = 0.0;
         return;
     }
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap && has > 1e-6) scattered[at] = c * (cap / has);
 }
 #endif
 
@@ -549,7 +564,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            float range_w = saturate(1.0 - vv / (radius * radius));
+            // Reject sharp silhouette depth jumps under @ambient_safe=1 (ported
+            // from Larp-Fall v2.1) to prevent dark speckled trails behind vehicles.
+            if ((probe & 2u) != 0u) {
+                float depth_jump = abs(v.z) / max(0.12 * c.z, 0.20);
+                range_w *= saturate(1.0 - depth_jump);
+            }
+            sum += max(over, 0.0) / sqrt(vv + 1e-6) * range_w;
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
