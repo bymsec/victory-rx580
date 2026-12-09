@@ -83,18 +83,29 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     MODES.contains(&size).then_some(size)
 }
 
-/// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
-/// height): the title's own upscaler's scale (Series X; 2/3 without it).
-/// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
-/// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
-/// (said why).
+/// `VICTORY_RENDER_SCALE=<s>`, 0.125 to 1.0 (0.125: an eighth of the
+/// output's width and height): the title's own upscaler's scale (Series X;
+/// 2/3 without it). Tested at 1.0 (run res-4); below 2/3 the title's
+/// largest render size (+0x94, max(2/3, scale)) stays at 2/3. `None` if
+/// unset or out of range (said why). The 0.125 floor (was 0.5, then 0.25)
+/// is for weak hosts: the title's own upscaler (6) has no jitter-phase
+/// division like FidelityFX's, which crashed at 0.5 (run res-6) and keeps
+/// the 0.5 floor.
 pub(crate) fn asked_render_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_RENDER_SCALE").ok()?;
-    let scale = parse_render_scale(&spec);
+    let scale = parse_own_scale(&spec);
     if scale.is_none() {
-        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.5 to 1.0");
+        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.125 to 1.0");
     }
     scale
+}
+
+/// The title's own upscaler scale: 0.125 to 1.0 (see [`asked_render_scale`]).
+pub(crate) fn parse_own_scale(spec: &str) -> Option<f32> {
+    spec.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|s| (0.125..=1.0).contains(s))
 }
 
 pub(crate) fn parse_render_scale(spec: &str) -> Option<f32> {
@@ -268,6 +279,22 @@ pub(crate) const OWN_SCALE: Site = Site {
     what: "the title's own upscaler's render scale",
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
+
+/// The largest-render-size clamp in the same method (+0x28f1e70+0x17):
+/// `vmaxss xmm0, xmm0, [rsi+90h]` followed by `vmovss [rsi+94h], xmm0`.
+/// A call before it returns the profile scale (2/3 on Series S), so the
+/// +94h field (largest render size) stays at 2/3 even when [`OWN_SCALE`]
+/// is patched lower. `VICTORY_UNCLAMP_LARGEST=1` turns the max into a
+/// plain load of the patched scale field, so the largest render size
+/// follows the asked scale.
+pub(crate) const LARGEST_UNCLAMP: Site = Site {
+    at: 0x28f1e87,
+    what: "largest render size clamp",
+    bytes: &[0xc5, 0xfa, 0x5f, 0x86, 0x90, 0x00, 0x00, 0x00],
+};
+
+/// [`LARGEST_UNCLAMP`] as a plain `vmovss xmm0, [rsi+90h]`.
+pub(crate) const LARGEST_UNCLAMP_CODE: &[u8] = &[0xc5, 0xfa, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00];
 
 /// FidelityFX's render size method, +0x28ef680, and its padding: the scale
 /// is 1.0 (+0x5fc6ed8) or, on Series S, 2/3 (+0x615d95c), loaded at +0x28
@@ -559,6 +586,13 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
+    if std::env::var_os("VICTORY_UNCLAMP_LARGEST").is_some_and(|v| v == "1") {
+        asked.push((
+            &LARGEST_UNCLAMP,
+            LARGEST_UNCLAMP_CODE.to_vec(),
+            "largest follows scale".into(),
+        ));
+    }
     if let Some(s) = asked_ffx_scale() {
         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
     }
@@ -705,6 +739,10 @@ mod tests {
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
+        assert_eq!(parse_own_scale("0.125"), Some(0.125));
+        assert_eq!(parse_own_scale("0.25"), Some(0.25));
+        assert_eq!(parse_own_scale("0.4"), Some(0.4));
+        assert_eq!(parse_own_scale("0.1"), None);
         assert_eq!(parse_render_scale("1.5"), None);
     }
 

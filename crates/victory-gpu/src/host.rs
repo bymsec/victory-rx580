@@ -1929,6 +1929,33 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     drop(overflow);
 }
 
+/// A chunk of a list's wave-scratch arena: card memory compute dispatches
+/// write their per-group scratch to, cut in slices instead of one buffer a
+/// dispatch. Chunks are kept across resets; one is added when the others
+/// have no room, so the arena holds at most what the frame's dispatches took
+/// (never a doubling of it).
+struct WaveChunk {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    cap: u64,
+    used: u64,
+}
+
+/// Whether wave scratch comes from a list's arena (on by default;
+/// `VICTORY_WAVE_SCRATCH_ARENA=0`: a fresh card buffer per dispatch, as
+/// before).
+fn wave_arena() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_SCRATCH_ARENA").is_none_or(|v| v != "0"))
+}
+
+/// The slice a `bytes`-long dispatch takes from an arena used up to `used`
+/// of `cap`: its start (256-byte aligned) and the use after it, if it fits.
+fn wave_slice(used: u64, bytes: u64, cap: u64) -> Option<(u64, u64)> {
+    let start = used.checked_next_multiple_of(256)?;
+    start.checked_add(bytes).filter(|&end| end <= cap).map(|end| (start, end))
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     /// The allocator its recording is in: from [`take_allocator`] at its
@@ -1945,6 +1972,9 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Card memory for compute wave scratch: chunks of buffers cut in
+    /// slices, kept across resets ([`HostList::wave_scratch`]).
+    wave: Mutex<Vec<WaveChunk>>,
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
@@ -6561,6 +6591,7 @@ impl Host {
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
+                wave: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
@@ -10037,6 +10068,7 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.emu_in_srv.store(0, Ordering::Relaxed);
+        self.wave.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.emu_meta_indirect.store(0, Ordering::Relaxed);
         self.vrs_rate.store(0, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
@@ -11387,6 +11419,45 @@ impl HostList {
     /// deduplicates by raw COM pointer before `QueryInterface` / `AddRef` /
     /// `Vec::push` (eliminating tens of thousands of redundant ref-count ops
     /// per frame and on reset).
+    /// Card memory for one dispatch's wave scratch, and the GPU address of
+    /// its first byte. One buffer a list, cut in 256-byte-aligned slices,
+    /// kept across resets and let go with the list: every dispatch still
+    /// writes bytes of its own (nothing new races), but the card is asked
+    /// for memory once a list and size class instead of once a dispatch. On
+    /// 2 GB cards the world's first frames record hundreds of these and the
+    /// refusals came in one burst of 105 ms (306 E_OUTOFMEMORY, "no
+    /// unordered-access buffer", before the device was removed).
+    pub(crate) fn wave_scratch(&self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+        let bytes = bytes.max(4);
+        if !wave_arena() {
+            let buffer = host()?.uav_buffer(bytes)?;
+            // SAFETY: plain GPU virtual address query on a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            self.keep(&buffer);
+            return Some((buffer, gpu));
+        }
+        let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+        let chunk = wave.iter().position(|c| wave_slice(c.used, bytes, c.cap).is_some());
+        let chunk = match chunk {
+            Some(i) => i,
+            None => {
+                let cap = bytes.max(1 << 20).next_multiple_of(1 << 20);
+                let buffer = host()?.uav_buffer(cap)?;
+                // SAFETY: plain GPU virtual address query on a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                tracing::info!(cap_kb = cap >> 10, chunks = wave.len() + 1, "wave scratch arena chunk");
+                wave.push(WaveChunk { buffer, gpu, cap, used: 0 });
+                wave.len() - 1
+            }
+        };
+        let (start, end) = wave_slice(wave[chunk].used, bytes, wave[chunk].cap)?;
+        wave[chunk].used = end;
+        let (buffer, gpu) = (wave[chunk].buffer.clone(), wave[chunk].gpu + start);
+        drop(wave);
+        self.keep(&buffer);
+        Some((buffer, gpu))
+    }
+
     pub(crate) fn keep(&self, object: &impl Interface) {
         if crate::live_off!(crate::switch::LiveFlag::KeepDedup, "VICTORY_KEEP_DEDUP") {
             let raw = object.as_raw() as usize;
@@ -16783,3 +16854,18 @@ mod flight_pace_tests {
     }
 }
 
+
+#[cfg(test)]
+mod wave {
+    use super::wave_slice;
+
+    #[test]
+    fn wave_slices_are_aligned_and_never_share_bytes() {
+        assert_eq!(wave_slice(0, 512, 1024), Some((0, 512)));
+        assert_eq!(wave_slice(512, 512, 1024), Some((512, 1024)));
+        assert_eq!(wave_slice(512, 513, 1024), None);
+        assert_eq!(wave_slice(1, 4, 1024), Some((256, 260)));
+        assert_eq!(wave_slice(0, 0, 0), Some((0, 0)));
+        assert_eq!(wave_slice(u64::MAX - 4, 4, u64::MAX), None);
+    }
+}

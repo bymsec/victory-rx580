@@ -10,6 +10,20 @@ It is built on **Simo's fork of [VIctory](https://github.com/Marvisak/VIctory)**
 > [!IMPORTANT]
 > **No game files are included and none ever will be.** You need your own legally owned copy of the game files.
 
+> **Unofficial community project.** Not affiliated with Rockstar Games, Take-Two Interactive, Microsoft, AMD or NVIDIA. "GTA VI" / "Grand Theft Auto VI" are trademarks of their respective owners; they are mentioned here only to describe what this project works with.
+
+**At a glance**
+
+| GPU | Status today |
+|---|---|
+| AMD RX 580 8 GB | Tested by upstream (Old Wolf, about 10-18 fps) — the guide below is for this card |
+| NVIDIA GTX 1050 2 GB | Shader translation validated offline on the real card; about 1.0-1.5 fps measured on related builds (hardware ceiling) — [details](#other-gpus-gtx-1050-pascal-and-turingampere) |
+| RTX 2060 / 3050, RTX 3060+ | Native path implemented and validated offline, **not run on real hardware yet** |
+
+**This repository (EniVI-2go)** is a fork: it carries this source tree plus community builds for the GTX 1050 / Turing / Ampere profiles. The Old Wolf RX 580 launcher itself is released upstream at [bymsec/victory-rx580](https://github.com/bymsec/victory-rx580) — both download paths are kept below on purpose, so you grab the right thing for your card.
+
+**Contents:** [What you need](#1-what-you-need) · [Install](#2-install-step-by-step) · [Mod menu](#3-in-the-game-the-mod-menu) · [Settings](#4-launcher-settings) · [Problems](#5-problems-and-fixes) · [Other GPUs](#other-gpus-gtx-1050-pascal-and-turingampere) · [Credits](#credits) · [License](#license)
+
 ---
 
 ## 1. What you need
@@ -31,6 +45,8 @@ It is built on **Simo's fork of [VIctory](https://github.com/Marvisak/VIctory)**
 **Step 1: Download Old Wolf**
 
 Go to **[Releases](https://github.com/bymsec/victory-rx580/releases)**, take the newest version at the top and download `OldWolf-rx580-simo.zip` (under *Assets*).
+
+On this fork instead, the **[EniVI-2go Releases](https://github.com/eni-dev09/EniVI-2go/releases)** carry the GTX 1050 / Turing / Ampere profile packs (launchers + configs) — see [Other GPUs](#other-gpus-gtx-1050-pascal-and-turingampere). The RX 580 Old Wolf zip above is upstream's own release.
 
 **Step 2: Install .NET 8 Desktop Runtime** (once)
 
@@ -84,6 +100,8 @@ While the menu is open these keys go to the menu, not the game (close it to use 
 
 Do not see it? Click once into the game window and make sure no other mod menu is open. The menu can be switched to Turkish on the Tools page.
 
+**Frame generation item:** the menu can also switch a real optical-flow frame interpolator live (upstream `igpu_fg`: the game renders on the main GPU, a second GPU interpolates; 1 = off, 2, 3 = multiplier). It only works if frame generation was enabled at launch, it tears at very low fps (the menu's "lowest fps" floor pauses it), and the displayed fps then counts interpolated frames, not rendered ones. It is not tested on the GTX 1050 profile — see [Other GPUs](#other-gpus-gtx-1050-pascal-and-turingampere).
+
 ---
 
 ## 4. Launcher settings
@@ -117,7 +135,7 @@ Do not see it? Click once into the game window and make sure no other mod menu i
 | Crash while loading with FSR | Switch the upscaler back to **Title 2/3 (Default)** |
 | Mod menu does not appear | Num Lock on, click into the game window, close any other mod menu |
 
-**Still stuck?** Click **Logs** in the launcher, take the newest `run.log`, and open an [issue](https://github.com/bymsec/victory-rx580/issues) with your GPU, RAM and what happened. This is a hobby project: no promises on fixes.
+**Still stuck?** Click **Logs** in the launcher, take the newest `run.log`, and open an [issue](https://github.com/bymsec/victory-rx580/issues) with your GPU, RAM and what happened. This is a hobby project: no promises on fixes. For the GTX 1050 / Turing / Ampere profile builds published on this fork, open the issue [here](https://github.com/eni-dev09/EniVI-2go/issues) instead.
 
 ---
 
@@ -153,6 +171,17 @@ Old Wolf is Windows only. For Linux (Proton) there is a community guide: **[LINU
 ## For developers
 
 Technical notes, measurements and all `VICTORY_*` switches: **[rx580/NOTES.md](rx580/NOTES.md)**. Build with `cargo build --release -p victory`, run with `rx580/run_rx580.ps1`.
+
+## Other GPUs: GTX 1050 (Pascal) and Turing/Ampere
+
+Contributors have also worked on two other hardware paths. Status, honestly:
+
+| GPU | Status |
+|---|---|
+| **NVIDIA GTX 1050 2 GB (Pascal)** | Shader translation fully validated offline on the real card (26,084/26,084 programs, mesh shaders emulated in compute, barycentrics via a Geometry Shader producer). The 2019-frame `E_OUTOFMEMORY` was fixed. Earlier runs of related builds measured ~1.0-1.5 FPS — the GPU is saturated, that is a hardware ceiling. The final binary itself was never launched into the game on the test machine (no game executable available there). Details: `BUILD-STATUS-GTX1050.txt`. |
+| **RTX 2060 / 3050 (Turing), RTX 3060+ (Ampere)** | The `--target-turing` path (native mesh shaders + hardware `SV_Barycentrics`) is implemented and validated offline, but **has not been run on real hardware**. No FPS numbers exist yet. If you test it, please open an issue with actual measurements. |
+
+Releases for these profiles (launchers + configs, same honest notes) are on the Releases page. No performance is promised for hardware that has not been measured.
 
 ## License
 

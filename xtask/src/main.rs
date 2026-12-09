@@ -1,5 +1,6 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod agility;
 mod policy;
 #[cfg(test)]
 mod switches;
@@ -19,6 +20,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Stage the pinned D3D12 Agility SDK runtime beside the release binary.
+    Agility {
+        /// Use a previously downloaded 1.620.2 NuGet package.
+        #[arg(long)]
+        package: Option<PathBuf>,
+        /// Directory containing `victory.exe` (default: target/release).
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+    },
     /// Enforce the asset policy: the repository holds only small text files
     /// we wrote. Checks tracked and untracked-but-not-ignored files.
     Policy {
@@ -33,6 +43,13 @@ enum Cmd {
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
+        Cmd::Agility {
+            package,
+            output_dir,
+        } => {
+            let output_dir = output_dir.unwrap_or_else(|| root.join("target/release"));
+            agility::stage(&root, package.as_deref(), &output_dir)
+        }
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::InstallHooks => {
             let status = Command::new("git")

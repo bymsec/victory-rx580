@@ -181,6 +181,9 @@ impl Host {
                     && let Some(debug) = debug
                 {
                     debug.EnableDebugLayer();
+                    eprintln!("D3D12 debug layer enabled");
+                } else {
+                    eprintln!("D3D12 debug layer unavailable");
                 }
             }
             let mut device: Option<ID3D12Device> = None;
@@ -301,6 +304,16 @@ impl Host {
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
+        self.root_signature_for_with(stages, &[])
+    }
+
+    /// [`Host::root_signature_for`] with parameters appended after the
+    /// stages' own (the emulated-mesh control block and scratch UAVs).
+    fn root_signature_for_with(
+        &self,
+        stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
+        extra: &[D3D12_ROOT_PARAMETER1],
+    ) -> Result<ID3D12RootSignature, String> {
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
             .iter()
             .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
@@ -343,6 +356,7 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
+        params.extend_from_slice(extra);
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.
         // Older runtimes may not recognize OPTIONS19; that means no support.
@@ -415,6 +429,55 @@ impl Host {
         Ok((root, pso))
     }
 
+    /// The compute half of the runtime's emulated-mesh pipeline: the
+    /// emulation's 4-dword control block and two scratch UAVs in
+    /// `MESH_EMU_SPACE`, as `victory-gpu`'s `EmulatedMeshPipeline` declares
+    /// them. Creating it from the translated mesh module alone proves the
+    /// module and signature reach a D3D12 PSO, not that a frame draws.
+    pub fn emulated_mesh_compute_pipeline(
+        &self,
+        ms: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let extra = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: super::MESH_EMU_SPACE,
+                        Num32BitValues: 4,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: super::MESH_EMU_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 1,
+                        RegisterSpace: super::MESH_EMU_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let root = self.root_signature_for_with(&[(ms, D3D12_SHADER_VISIBILITY_ALL)], &extra)?;
+        let pso = self.compute_pipeline_with(&root, &ms.dxil)?;
+        Ok((root, pso))
+    }
+
     pub fn compute_pipeline_with(
         &self,
         root: &ID3D12RootSignature,
@@ -481,6 +544,55 @@ impl Host {
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
         self.pipeline_with_gs(root, vs, None, ps)
+    }
+
+    /// Create the pass-through graphics half of the software mesh path.
+    /// Used by the physical-device regression test alongside the compute
+    /// dispatch test; this mirrors the runtime's `t0, space MESH_EMU_SPACE`
+    /// scratch-buffer binding.
+    #[cfg(test)]
+    pub fn emulated_mesh_graphics_pipeline(
+        &self,
+        emu: &super::MeshEmulation,
+        ps: &HostShader,
+    ) -> Result<ID3D12PipelineState, String> {
+        let param = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 0,
+                    RegisterSpace: super::MESH_EMU_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        };
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 1,
+                    pParameters: &param,
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: the root signature description points at a live parameter.
+        let root = unsafe {
+            let mut blob = None;
+            let mut error = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
+                .map_err(err)?;
+            let blob: ID3DBlob = blob.ok_or("no emulated-mesh root signature blob")?;
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            self.device.CreateRootSignature(0, bytes).map_err(err)?
+        };
+        self.pipeline_with(&root, &emu.vs_dxil, &ps.dxil)
     }
 
     /// As [`Host::pipeline_with`], with a geometry shader between the two
@@ -565,7 +677,7 @@ impl Host {
         }
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
-        pso.map_err(err)
+        pso.map_err(|e| self.explained(e))
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh

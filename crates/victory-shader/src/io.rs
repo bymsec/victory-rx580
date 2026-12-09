@@ -297,6 +297,10 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 ));
             }
             let loaded = vec![
+                // The console mesh shader is a compute-shaped program: v0
+                // holds the thread's index in the group (its vertex and
+                // primitive index), as it does for a compute shader.
+                (Reg::V(0), Input::ThreadIdInGroup(0)),
                 (Reg::V(5), Input::MeshGroup),
                 (Reg::S(3), Input::MergedWaveInfo),
             ];
