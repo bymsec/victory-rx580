@@ -891,6 +891,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     crate::draw::in_place_indirect_line(frames);
     crate::port_descriptors::line(frames);
+    host::view_cache_line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -1642,7 +1643,7 @@ static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new(
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
-    host::bump_view_cache_epoch();
+    host::bump_resource_views(resource);
     MADE_LATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1826,7 +1827,7 @@ pub(crate) fn wait_view_makers() {
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
     {
-        host::bump_view_cache_epoch();
+        host::bump_resource_views(resource);
         WAITING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1865,6 +1866,39 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// If `words` (already checked against [`VIEW_TAG`]) encodes an inline constant
+/// buffer view, returns `(address, size)` directly without touching `LIST_VIEWS`
+/// or `VIEWS` locks.
+#[inline]
+pub(crate) fn constant_from_record(words: [u32; 3]) -> Option<(u64, u32)> {
+    if words[2] >> KIND_SHIFT != CONSTANT {
+        return None;
+    }
+    match constant_of(words[1], words[2]) {
+        View::Constant(address, size) => Some((address, size)),
+        _ => None,
+    }
+}
+
+/// If `words` (already checked against [`VIEW_TAG`]) encodes an inline placed
+/// view, returns `(shape_id, address)` without acquiring `VIEWS`.
+#[inline]
+pub(crate) fn placed_inline_parts(words: [u32; 3]) -> Option<(u32, u64)> {
+    if words[2] >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    let p = payload(words[1], words[2]);
+    let address = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let shape = (p >> PLACED_ADDRESS_BITS) as u32;
+    Some((shape, address))
+}
+
+/// Returns the immutable `(unordered, resource_words, view_rest_words)` for
+/// append-only `shape` index `shape`, for thread-local shape caching.
+pub(crate) fn placed_shape_at(shape: u32) -> Option<(bool, [u32; 14], [u32; 14])> {
+    views_read().shapes.get(shape as usize).copied()
 }
 
 /// The words of the record at `handle`, if they are a view's.

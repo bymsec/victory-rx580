@@ -91,6 +91,7 @@ static const uint GROUPS = 1u << 20;
 // crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 [RootSignature(RS)]
@@ -174,6 +175,79 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
+        all_fit = 0u;
+#if FITS
+        uint total = 0u;
+        uint biggest_fast = 0u;
+        for (uint j0 = 0; j0 < n; j0++) {
+            uint c = costs[j0];
+            biggest_fast = max(biggest_fast, c);
+            total = (total > BUDGET || BUDGET - total < c) ? (BUDGET + 1u) : (total + c);
+        }
+        uint before;
+        budget.InterlockedOr(0, 0, before);
+        bool charged_whole = false;
+        if (total <= BUDGET) {
+            [allow_uav_condition]
+            while (before <= BUDGET - total) {
+                if (total == 0u) {
+                    charged_whole = true;
+                    break;
+                }
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, before + total, prev);
+                if (prev == before) {
+                    charged_whole = true;
+                    break;
+                }
+                before = prev;
+            }
+        }
+        if (charged_whole) {
+            all_fit = 1u;
+            if (biggest_fast >= (1u << 22)) {
+                uint told;
+                budget.InterlockedMax(16, biggest_fast, told);
+            }
+        } else {
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            uint at = before;
+            uint refused = 0;
+            uint biggest = 0;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                    biggest = max(biggest, c);
+                }
+                fits[k] = fit;
+            }
+            uint told;
+            if (refused > 0) {
+                budget.InterlockedAdd(12, refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
+        }
+#else
         // What the records charge, from `before` on, in lane order: a
         // record that does not fit whole runs empty and takes the rest
         // (`rest`).
@@ -218,6 +292,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (biggest >= (1u << 22)) {
             budget.InterlockedMax(16, biggest, told);
         }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && kind > 2 && n > 0) {
@@ -228,7 +303,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
-    bool over = fits[gi] == 0;
+    bool over = all_fit == 0u && fits[gi] == 0;
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -288,22 +363,33 @@ unsafe impl Send for Clamp {}
 // SAFETY: as above.
 unsafe impl Sync for Clamp {}
 
+/// Whole-group-fits fast path in the indirect argument clamp shader
+/// (live `@clamp_fits=0|1`, startup default `VICTORY_CLAMP_FITS=1`, default OFF).
+/// Keeps both plain (`FITS=0`) and fast-path (`FITS=1`) clamp pipelines cached
+/// so flipping `@clamp_fits` switches live on the very next dispatch.
+/// CREDITS: TrustNo1/Darner commit bc1fc80 / larpcity/larp commit 81f6c0e (GPL-3).
+fn clamp_fits_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::ClampFits, "VICTORY_CLAMP_FITS")
+}
+
 fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| match make() {
+    static CLAMP: [std::sync::OnceLock<Option<Clamp>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    let fits = usize::from(clamp_fits_on());
+    CLAMP[fits]
+        .get_or_init(|| match make_with_fits(fits != 0) {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
+                tracing::warn!(error = %e, fits = fits != 0, "no argument clamp: indirect execution dropped");
                 None
             }
         })
         .as_ref()
 }
 
-fn make() -> windows::core::Result<Clamp> {
+fn make_with_fits(fits: bool) -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+    make_shader_for_fits(device, SOURCE, "clamp", fits)
 }
 
 fn meta() -> Option<&'static Clamp> {
@@ -343,16 +429,26 @@ fn widest(amd: bool) -> u32 {
     if amd && on { 1 << 20 } else { 65_535 }
 }
 
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
+/// PCI vendor ID of `device`'s DXGI adapter (0 on query failure).
+pub(crate) fn vendor_id(device: &ID3D12Device) -> u32 {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .map_or(0, |d| d.VendorId)
     }
+}
+
+/// Whether `device` is an AMD card's.
+pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor_id(device) == 0x1002
+}
+
+/// Whether `device` is an NVIDIA card's.
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
+    vendor_id(device) == 0x10DE
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -371,8 +467,13 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     make_shader_for(device, source, "clamp")
 }
 
-/// Compiles `source` under `name`, with `WIDEST` and `REST` defined.
+/// Compiles `source` under `name`, with `WIDEST`, `REST`, and `FITS=0` defined.
 fn make_shader_for(device: &ID3D12Device, source: &str, name: &str) -> windows::core::Result<Clamp> {
+    make_shader_for_fits(device, source, name, false)
+}
+
+/// Compiles `source` under `name`, with `WIDEST`, `REST`, and `FITS` defined.
+fn make_shader_for_fits(device: &ID3D12Device, source: &str, name: &str, fits: bool) -> windows::core::Result<Clamp> {
     // `EMU_DRAW(vertices, groups)`: an emulated mesh record's draw arguments,
     // one instance a group, or with `VICTORY_EMU_INDEXED=1` one instance of
     // them all (an indexed pipeline's index count; the others' pass-through
@@ -382,7 +483,12 @@ fn make_shader_for(device: &ID3D12Device, source: &str, name: &str) -> windows::
     } else {
         "#define EMU_DRAW(v, g) uint4((v), (g), 0u, 0u)"
     };
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{emu_draw}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define FITS {}\n{emu_draw}\n{source}",
+        widest(amd(device)),
+        rest(),
+        u32::from(fits)
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let entry = std::ffi::CString::new(name).unwrap_or_default();
@@ -442,6 +548,8 @@ pub(crate) fn mesh_emu_meta(list: &HostList, meta_gpu: u64, mode: u32, arg: u32)
     let Some(m) = meta() else {
         return false;
     };
+    #[cfg(feature = "diagnostics")]
+    list.note_timing(|| "emubank_meta init".to_owned());
     let l = &list.list;
     let constants = [mode, arg];
     // SAFETY: an open list with our root signature, pipeline, and live `meta_gpu` UAV.
@@ -542,7 +650,13 @@ pub(crate) fn bound_emu_mesh(
     // (+64: an indexed draw of the last slot reads 4 bytes past it.)
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(dst_bytes + 64)?);
     let before = list.indirect_state(&dst);
-    let recorded = record_clamp_emu(
+    let budget_res = indclamp_targeted_on().then(|| list.budget_resource()).flatten();
+    if indclamp_targeted_on() {
+        list.keep(src.0);
+    }
+    #[cfg(feature = "diagnostics")]
+    list.note_timing(|| "indclamp_emu clamp".to_owned());
+    let recorded = record_clamp_emu_with(
         c,
         &list.list,
         (&dst, before),
@@ -552,6 +666,7 @@ pub(crate) fn bound_emu_mesh(
         (EMU_MESH_KIND, src_stride, records),
         u32::from(ahead) << 1,
         (emu_verts, emu_cap),
+        indclamp_targeted_on().then_some((list.uav_dirty(), budget_res.as_ref())),
     );
     if recorded {
         list.indirect_readable(&dst);
@@ -574,7 +689,28 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let targeted = indclamp_targeted_on();
+    let budget_res = targeted.then(|| list.budget_resource()).flatten();
+    if targeted {
+        list.keep(src.0);
+        if let Some((cnt, _)) = count {
+            list.keep(cnt);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    list.note_timing(|| "indclamp_single clamp".to_owned());
+    let recorded = record_clamp_emu_with(
+        c,
+        &list.list,
+        (dst, before),
+        budget,
+        src,
+        count,
+        spec,
+        u32::from(ahead) << 1,
+        (0, 0),
+        targeted.then_some((list.uav_dirty(), budget_res.as_ref())),
+    );
     if recorded {
         list.indirect_readable(dst);
     }
@@ -587,6 +723,7 @@ fn clamp_into(
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -611,7 +748,23 @@ fn record_clamp_as(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn record_clamp_emu(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+    emu: (u32, u32),
+) -> bool {
+    record_clamp_emu_with(c, l, dst, budget, src, count, spec, how, emu, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_emu_with(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
@@ -621,6 +774,7 @@ fn record_clamp_emu(
     (kind, stride, records): (u32, u32, u32),
     how: u32,
     (emu_verts, emu_cap): (u32, u32),
+    targeted: Option<(bool, Option<&ID3D12Resource>)>,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -689,47 +843,87 @@ fn record_clamp_emu(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let first = [
-        uav_barrier(),
-        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
-    let second = [
-        uav_barrier(),
-        transition(
-            dst,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        ),
-    ];
-    let skip = usize::from(!waits);
+    let dst_to_uav = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let dst_to_ind = transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    );
     unsafe {
-        // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
-        if records > 0 {
-            l.SetComputeRootSignature(&c.root);
-            l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.SetComputeRootUnorderedAccessView(4, budget);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+        if let Some((uav_dirty, budget_res)) = targeted {
+            if waits {
+                let mut pre = Vec::with_capacity(4);
+                let src_raw = windows::core::Interface::as_raw(src) as usize;
+                if uav_dirty {
+                    pre.push(uav_barrier_for(src));
+                    if let Some((cnt, _)) = count {
+                        let cnt_raw = windows::core::Interface::as_raw(cnt) as usize;
+                        if cnt_raw != src_raw {
+                            pre.push(uav_barrier_for(cnt));
+                        }
+                    }
+                }
+                if let Some(b_res) = budget_res {
+                    let b_raw = windows::core::Interface::as_raw(b_res) as usize;
+                    if !uav_dirty || b_raw != src_raw {
+                        pre.push(uav_barrier_for(b_res));
+                    }
+                }
+                pre.push(dst_to_uav);
+                l.ResourceBarrier(&pre);
+            } else {
+                l.ResourceBarrier(&[dst_to_uav]);
+            }
+            if records > 0 {
+                l.SetComputeRootSignature(&c.root);
+                l.SetPipelineState(&c.pso);
+                l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, src_gpu);
+                l.SetComputeRootShaderResourceView(2, count_gpu);
+                l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+                l.SetComputeRootUnorderedAccessView(4, budget);
+                l.Dispatch(records.div_ceil(64), 1, 1);
+            }
+            // `dst_to_ind` orders this clamp's writes to `dst` before indirect reads;
+            // no trailing global `UAV_BARRIER(NULL)` needed.
+            l.ResourceBarrier(&[dst_to_ind]);
+        } else {
+            let first = [uav_barrier(), dst_to_uav];
+            let second = [uav_barrier(), dst_to_ind];
+            let skip = usize::from(!waits);
+            // Earlier shader writes (the title's argument and count passes) first.
+            l.ResourceBarrier(&first[skip..]);
+            if records > 0 {
+                l.SetComputeRootSignature(&c.root);
+                l.SetPipelineState(&c.pso);
+                l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, src_gpu);
+                l.SetComputeRootShaderResourceView(2, count_gpu);
+                l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+                l.SetComputeRootUnorderedAccessView(4, budget);
+                l.Dispatch(records.div_ceil(64), 1, 1);
+            }
+            l.ResourceBarrier(&second[skip..]);
         }
-        l.ResourceBarrier(&second[skip..]);
     }
     true
 }
 
-/// The batched clamp's pipeline ([`batch`]).
+/// The batched clamp's pipeline ([`batch`]), switching live between plain and
+/// whole-group-fits (`@clamp_fits=0|1`).
 fn batch_clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
+    static CLAMP: [std::sync::OnceLock<Option<Clamp>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    let fits = usize::from(clamp_fits_on());
+    CLAMP[fits]
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let made = host()
+                .ok_or_else(windows::core::Error::empty)
+                .and_then(|h| make_shader_for_fits(&h.device, batch::SOURCE, "clamp", fits != 0));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "no batched argument clamp: records are clamped one at a time");
+                    tracing::warn!(error = %e, fits = fits != 0, "no batched argument clamp: records are clamped one at a time");
                     None
                 }
             }
@@ -743,9 +937,17 @@ fn batch_clamp8() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE_8));
+            let src = if batch::fast_clamp_on() {
+                batch::SOURCE_8_FAST
+            } else {
+                batch::SOURCE_8
+            };
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, src));
             match made {
-                Ok(c) => Some(c),
+                Ok(c) => {
+                    tracing::info!(fast_clamp = batch::fast_clamp_on(), "compiled 8-source batched indirect clamp");
+                    Some(c)
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "no 8-source batched argument clamp: falling back to 4-source");
                     None
@@ -767,38 +969,97 @@ pub(crate) fn open_batch(
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let want8 = batch::batch8_on() || batch::mesh_packed_on();
+    let targeted = indclamp_targeted_on();
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
     if want8 && let Some(c8) = batch_clamp8() {
         let budget = list.budget()?;
+        let budget_res = targeted.then(|| list.budget_resource()).flatten();
         let (jobs, at) = list.scratch(batch::TABLE)?;
         let (dst, base, before) = list.batch_place()?;
         let mut ids = [0u64; batch::SOURCES_8];
         let mut sources = [gpu(source.1)?; batch::SOURCES_8];
         ids[0] = source.0;
+        let mut target_bufs: Vec<&ID3D12Resource> = Vec::new();
+        let mut seen_raw = [0usize; batch::SOURCES_8 + 1];
+        let mut seen_n = 0usize;
+        let uav_dirty = list.uav_dirty();
+        if targeted {
+            list.keep(source.1);
+            if uav_dirty {
+                let raw = windows::core::Interface::as_raw(source.1) as usize;
+                seen_raw[seen_n] = raw;
+                seen_n += 1;
+                target_bufs.push(source.1);
+            }
+        }
         let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES_8 - 1);
         for (i, (id, buffer)) in others.enumerate() {
             if let Some(addr) = gpu(buffer) {
                 list.keep(buffer);
                 (ids[i + 1], sources[i + 1]) = (*id, addr);
+                if targeted && uav_dirty {
+                    let raw = windows::core::Interface::as_raw(buffer) as usize;
+                    if !seen_raw[..seen_n].contains(&raw) {
+                        seen_raw[seen_n] = raw;
+                        seen_n += 1;
+                        target_bufs.push(buffer);
+                    }
+                }
+            }
+        }
+        if targeted
+            && let Some(ref b_res) = budget_res
+        {
+            let raw = windows::core::Interface::as_raw(b_res) as usize;
+            if !seen_raw[..seen_n].contains(&raw) {
+                seen_raw[seen_n] = raw;
+                seen_n += 1;
+                target_bufs.push(b_res);
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-        batch::record8(c8, &list.list, (&dst, before), budget, sources, jobs);
+        {
+            crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+            list.note_timing(|| "indclamp_batch record".to_owned());
+        }
+        batch::record8_with(
+            c8,
+            &list.list,
+            (&dst, before),
+            budget,
+            sources,
+            jobs,
+            targeted.then_some(target_bufs.as_slice()),
+        );
         // SAFETY: the list's own upload memory of `batch::TABLE` bytes.
-        return Some((unsafe { batch::Table::new8(at, base, ids) }, dst));
+        let table = unsafe { batch::Table::new8(at, base, ids) };
+        return Some((table, dst));
     }
     let c = batch_clamp()?;
     let budget = list.budget()?;
+    let budget_res = targeted.then(|| list.budget_resource()).flatten();
     let (jobs, at) = list.scratch(batch::TABLE)?;
     let (dst, base, before) = list.batch_place()?;
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
+    let mut target_bufs: Vec<&ID3D12Resource> = Vec::new();
+    let mut seen_raw = [0usize; batch::SOURCES + 1];
+    let mut seen_n = 0usize;
+    let uav_dirty = list.uav_dirty();
+    if targeted {
+        list.keep(source.1);
+        if uav_dirty {
+            let raw = windows::core::Interface::as_raw(source.1) as usize;
+            seen_raw[seen_n] = raw;
+            seen_n += 1;
+            target_bufs.push(source.1);
+        }
+    }
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
@@ -806,11 +1067,38 @@ pub(crate) fn open_batch(
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
             (ids[i + 1], sources[i + 1]) = (*id, at);
+            if targeted && uav_dirty {
+                let raw = windows::core::Interface::as_raw(buffer) as usize;
+                if !seen_raw[..seen_n].contains(&raw) {
+                    seen_raw[seen_n] = raw;
+                    seen_n += 1;
+                    target_bufs.push(buffer);
+                }
+            }
+        }
+    }
+    if targeted
+        && let Some(ref b_res) = budget_res
+    {
+        let raw = windows::core::Interface::as_raw(b_res) as usize;
+        if !seen_raw[..seen_n].contains(&raw) {
+            target_bufs.push(b_res);
         }
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    {
+        crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+        list.note_timing(|| "indclamp_batch record".to_owned());
+    }
+    batch::record_with(
+        c,
+        &list.list,
+        (&dst, before),
+        budget,
+        sources,
+        jobs,
+        targeted.then_some(target_bufs.as_slice()),
+    );
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -823,6 +1111,20 @@ pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12R
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }
 
+/// Live `@indclamp_targeted=0|1` / `VICTORY_INDCLAMP_TARGETED=1` (default OFF):
+/// replaces global `UAV_BARRIER(NULL)` in [`open_batch`] and [`record_clamp_emu`]
+/// with targeted per-resource `UAV_BARRIER(Some(res))` on only the active source
+/// buffers and list budget buffer.
+pub(crate) fn indclamp_targeted_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_INDCLAMP_TARGETED") {
+        return on;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ENV.get_or_init(|| crate::switch::on("VICTORY_INDCLAMP_TARGETED"));
+    crate::switch::live_or(crate::switch::LiveFlag::IndclampTargeted, env_on)
+}
+
 pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -830,6 +1132,19 @@ pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+pub(crate) fn uav_barrier_for(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed COM pointer kept alive by the caller / `HostList`.
+                pResource: unsafe { std::mem::transmute_copy(res) },
             }),
         },
     }
@@ -3566,6 +3881,75 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     }
 
     #[test]
+    fn emulated_mesh_compact_meta_batch_barriers_execute_cleanly() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Some(bufs) = host.mesh_emu_buffers() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let slots = if bufs.pingpong.is_some() {
+            crate::host::EMU_PINGPONG_MAX_SLOTS
+        } else {
+            bufs.slots.len().min(8)
+        };
+        if let Some(ref pp) = bufs.pingpong {
+            // Verify dynamic sub-slot sizing tiers (`VICTORY_EMU_TIGHT_SLOTS=1` default).
+            assert_eq!(pp.slot_bytes_for(2_048), (2 << 20).min(pp.bank_bytes));
+            assert_eq!(pp.slot_bytes_for(5_120), (4 << 20).min(pp.bank_bytes));
+            assert_eq!(pp.slot_bytes_for(10_240), (8 << 20).min(pp.bank_bytes));
+            assert_eq!(pp.slot_bytes_for(20_480), (16 << 20).min(pp.bank_bytes));
+            assert_eq!(pp.slot_bytes_for(40_960), (32 << 20).min(pp.bank_bytes));
+            // Ping-Pong overlap cycle: Bank 0 -> SRV+INDIRECT, Bank 1 -> UAV (while Bank 0 stays SRV!),
+            // Bank 1 -> SRV+INDIRECT, Bank 0 -> UAV (re-armed), Bank 0 -> SRV+INDIRECT, then close().
+            list.emu_begin_bank(0, slots, bufs);
+            list.emu_bank_to_srv(0, true, bufs);
+            list.emu_begin_bank(1, slots, bufs);
+            list.emu_bank_to_srv(1, true, bufs);
+            list.emu_begin_bank(0, slots, bufs);
+            list.emu_bank_to_srv(0, true, bufs);
+        } else {
+            let mask: u16 = ((1u32 << slots) - 1) as u16;
+            list.emu_begin_batch(slots, bufs);
+            list.emu_slots_to_srv_batch(mask, true, bufs);
+            list.emu_begin_batch(slots, bufs);
+            list.emu_slots_to_srv_batch(mask, true, bufs);
+        }
+        // Verify meta_buf[0*64 + 16..36] was initialized to {0, 1, 0, 0, 0}.
+        let Some((rb, rb_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        list.emu_meta_to_uav(bufs);
+        // SAFETY: open list, live meta_buf in UAV state and readback shared buffer.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &bufs.meta_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&rb, 0, &bufs.meta_buf, 0, 256);
+            list.list.ResourceBarrier(&[transition(
+                &bufs.meta_buf,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        list.close();
+        assert_eq!(host.log_messages(), None, "D3D12 debug layer must report zero errors");
+        host.execute(&[&list]);
+        list.reset();
+        // SAFETY: list finished; mapped buffer readable.
+        let words = unsafe { std::slice::from_raw_parts(rb_ptr.cast::<u32>(), 64) };
+        for s in 0..slots.min(4) {
+            let base = s * 16 + 4; // +16 bytes = word 4
+            assert_eq!(words[base..base + 5], [0, 1, 0, 0, 0], "slot {s} DrawIndexedArgs init");
+        }
+    }
+
+    #[test]
     fn warp_emu_mesh_window_writes_clamped_dispatch_and_draw_pairs() {
         let Some(mut h) = WarpHarness::new() else {
             return;
@@ -3667,6 +4051,106 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(out[64..80], emu(5, 300));
         assert_eq!(out[80..83], [5, 1, 1], "a native mesh record");
         assert_eq!(batch::emu(1 << 16, 1), None);
+    }
+
+    #[test]
+    fn warp_source8_fast_fit_and_overflow() {
+        let Some(mut h) = WarpHarness::new() else {
+            return;
+        };
+        let pass = make_from(&h.device, batch::SOURCE_8_FAST).expect("SOURCE_8_FAST must compile");
+        let (_src, src_ptr, src_gpu) = h.shared_buffer(512);
+        let (_budget1, budget1_ptr, budget1_gpu) = h.shared_buffer(256);
+        let (_budget2, budget2_ptr, budget2_gpu) = h.shared_buffer(256);
+        let (_table1, table1_ptr, table1_gpu) = h.shared_buffer(batch::TABLE);
+        let (_table2, table2_ptr, table2_gpu) = h.shared_buffer(batch::TABLE);
+        let (back1, back1_ptr, _) = h.shared_buffer(1024);
+        let (back2, back2_ptr, _) = h.shared_buffer(1024);
+        let dst1 = h.default_uav(64 << 10);
+        let dst2 = h.default_uav(64 << 10);
+        // SAFETY: mapped buffers sized above, open command list.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0, 512);
+            std::ptr::write_bytes(budget1_ptr, 0, 256);
+            std::ptr::write_bytes(budget2_ptr, 0, 256);
+            // Case 2 starts with only 512 budget remaining (2 jobs of cost 256 fit, 2 refused).
+            budget2_ptr.cast::<u32>().write((1u32 << 27) - 512);
+            let s = std::slice::from_raw_parts_mut(src_ptr.cast::<u32>(), 32);
+            // rec 0: (2, 0, 0) -> cost 2 * 128 = 256
+            s[0] = 2;
+            // rec 1: (5, 0, 0) -> cost 5 * 128 = 640
+            s[8] = 5;
+            // rec 2: (5000, 0, 0) -> clamped to cap 64, cost 64 * 128 = 8192
+            s[16] = 5000;
+            // rec 3: (0, 0, 0) -> cost 0
+            s[24] = 0;
+
+            // Pass 1: fast-path fit (total cost = 256 + 640 + 8192 = 9088 << BUDGET).
+            batch::record8(
+                &pass,
+                &h.list,
+                (&dst1, D3D12_RESOURCE_STATE_COMMON),
+                budget1_gpu,
+                [src_gpu; 8],
+                table1_gpu,
+            );
+            let mut t1 = batch::Table::new8(table1_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0]);
+            let last = batch::emu(768, 64).unwrap();
+            for r in 0..4u64 {
+                assert_eq!(t1.place_emu(1, r * 32, EMU_MESH_KIND, last), Some(r * 64));
+            }
+            h.list.ResourceBarrier(&[transition(
+                &dst1,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            h.list.CopyBufferRegion(&back1, 0, &dst1, 0, 512);
+
+            // Pass 2: budget overflow fallback (4 jobs x 256 cost, only 512 budget left).
+            batch::record8(
+                &pass,
+                &h.list,
+                (&dst2, D3D12_RESOURCE_STATE_COMMON),
+                budget2_gpu,
+                [src_gpu; 8],
+                table2_gpu,
+            );
+            let mut t2 = batch::Table::new8(table2_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0]);
+            // Use 4 distinct caps so records don't deduplicate.
+            for k in 0..4u32 {
+                let cap = batch::emu(768, 60 + k).unwrap();
+                assert_eq!(t2.place_emu(1, 0, EMU_MESH_KIND, cap), Some(u64::from(k) * 64));
+            }
+            h.list.ResourceBarrier(&[transition(
+                &dst2,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            h.list.CopyBufferRegion(&back2, 0, &dst2, 0, 512);
+        }
+        h.submit_and_wait();
+        // SAFETY: list completed; mapped buffers readable.
+        unsafe {
+            let out1 = std::slice::from_raw_parts(back1_ptr.cast::<u32>(), 64);
+            let b1 = std::slice::from_raw_parts(budget1_ptr.cast::<u32>(), 6);
+            assert_eq!(out1[0..3], [2, 1, 1]);
+            assert_eq!(out1[16..19], [5, 1, 1]);
+            assert_eq!(out1[32..35], [64, 1, 1]);
+            assert_eq!(out1[48..51], [0, 0, 0]);
+            assert_eq!(b1[0], 256 + 640 + 8192, "fast-path budget charge");
+            assert_eq!(b1[1], 5000, "largest_asked");
+            assert_eq!(b1[2], 2 + 5 + 5000, "all_asked");
+            assert_eq!(b1[3], 0, "refused");
+
+            let out2 = std::slice::from_raw_parts(back2_ptr.cast::<u32>(), 64);
+            let b2 = std::slice::from_raw_parts(budget2_ptr.cast::<u32>(), 6);
+            assert_eq!(out2[0..3], [2, 1, 1], "job 0 fits");
+            assert_eq!(out2[16..19], [2, 1, 1], "job 1 fits");
+            assert_eq!(out2[32..35], [0, 0, 0], "job 2 refused");
+            assert_eq!(out2[48..51], [0, 0, 0], "job 3 refused");
+            assert_eq!(b2[0], 1u32 << 27, "budget filled to cap");
+            assert_eq!(b2[3], 2, "two jobs refused on overflow fallback");
+        }
     }
 
     /// Console 1D indirect mesh records (such as terrain/sand tessellation
@@ -3796,6 +4280,292 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         // packed (0,0,0) at slot 3 (byte offset 192, u32 index 48)
         assert_eq!(&out8[50..53], &[0, 0, 0], "batch8 packed (0,0,0) dispatch stays empty");
         assert_eq!(&out8[56..58], &[384, 0], "batch8 packed (0,0,0) draw -> 0 instances");
+    }
+
+    /// GPU7B diagnosis benchmark (ignored by default; run with `--ignored --nocapture`):
+    /// isolates RX 580 CPU record time AND GPU timestamp cost across 6,500 calls of:
+    /// 1) plain `Dispatch` EI(1)
+    /// 2) `[RootUAV, Dispatch]` EI(1)
+    /// 3) `[Constant(4), RootUAV, RootUAV, Dispatch]` EI(1)
+    /// 4) `[Constant(4), RootUAV, RootUAV, Dispatch]` EI(26) × 250
+    /// 5) plain `DrawIndexed` EI(1)
+    /// 6) `[RootSRV, DrawIndexed]` EI(1)
+    /// 7) `[RootSRV, DrawIndexed]` EI(26) × 250
+    #[test]
+    #[ignore]
+    fn bench_execute_indirect_signatures_rx580() {
+        let _turn = warp_turn();
+        const N: usize = 6500;
+        const BATCH: usize = 26;
+        // SAFETY: self-contained RX 580 timestamp benchmark.
+        unsafe {
+            let Ok(factory): Result<IDXGIFactory4, _> = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+                return;
+            };
+            let Ok(adapter) = factory.EnumAdapters(0) else {
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let freq = queue.GetTimestampFrequency().unwrap() as f64;
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let mut fence_val = 0u64;
+
+            const NOOP_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)"
+cbuffer Ctrl : register(b0) { uint4 ctrl; };
+RWByteAddressBuffer out_uav : register(u0);
+RWByteAddressBuffer meta_uav : register(u1);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 gid : SV_GroupID) {
+    if (ctrl.y == 999999u) {
+        out_uav.Store(0, gid.x);
+        meta_uav.Store(0, gid.x);
+    }
+}
+"#;
+            const NOOP_VS: &str = r#"
+#define RS "SRV(t0)"
+ByteAddressBuffer vs_srv : register(t0);
+[RootSignature(RS)]
+float4 main(uint vid : SV_VertexID) : SV_Position {
+    return float4(asfloat(vs_srv.Load(vid * 4u)), 0.0, 0.0, 1.0);
+}
+"#;
+            const NOOP_PS: &str = r#"
+uint main() : SV_Target0 { return 1u; }
+"#;
+            let cs = compile_cs(&device, NOOP_CS).unwrap();
+            let compile_blob = |src: &str, target: windows::core::PCSTR| -> Vec<u8> {
+                let mut code: Option<ID3DBlob> = None;
+                D3DCompile(src.as_ptr().cast(), src.len(), s!("bench"), None, None, s!("main"), target, 0, 0, &mut code, None).unwrap();
+                let code = code.unwrap();
+                std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec()
+            };
+            let vs_bc = compile_blob(NOOP_VS, s!("vs_5_1"));
+            let ps_bc = compile_blob(NOOP_PS, s!("ps_5_1"));
+            let gfx_root: ID3D12RootSignature = device.CreateRootSignature(0, &vs_bc).unwrap();
+            let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(gfx_root.clone())),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs_bc.as_ptr().cast(), BytecodeLength: vs_bc.len() },
+                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps_bc.as_ptr().cast(), BytecodeLength: ps_bc.len() },
+                BlendState: D3D12_BLEND_DESC {
+                    RenderTarget: [
+                        D3D12_RENDER_TARGET_BLEND_DESC { RenderTargetWriteMask: 0xF, ..Default::default() },
+                        Default::default(), Default::default(), Default::default(),
+                        Default::default(), Default::default(), Default::default(), Default::default(),
+                    ],
+                    ..Default::default()
+                },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            pso_desc.RTVFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+            let gfx_pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso_desc).unwrap();
+            std::mem::ManuallyDrop::drop(&mut pso_desc.pRootSignature);
+
+            let mk_sig = |stride: u32, args: &[D3D12_INDIRECT_ARGUMENT_DESC], root: Option<&ID3D12RootSignature>| -> ID3D12CommandSignature {
+                let mut sig = None;
+                device.CreateCommandSignature(
+                    &D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: args.len() as u32, pArgumentDescs: args.as_ptr(), NodeMask: 0 },
+                    root,
+                    &mut sig,
+                ).unwrap();
+                sig.unwrap()
+            };
+            let sig_disp_plain = mk_sig(64, &[D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() }], None);
+            let sig_disp_uav = mk_sig(64, &[
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW, Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: 1 } } },
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+            ], Some(&cs.root));
+            let sig_disp_full = mk_sig(64, &[
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 0, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: 4 } } },
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW, Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: 1 } } },
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW, Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: 2 } } },
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+            ], Some(&cs.root));
+            let sig_draw_plain = mk_sig(64, &[D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, ..Default::default() }], None);
+            let sig_draw_srv = mk_sig(64, &[
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW, Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 0 } } },
+                D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, ..Default::default() },
+            ], Some(&gfx_root));
+
+            let mk_buf = |size: u64, heap_ty: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: heap_ty, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: size, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
+                    },
+                    init, None, &mut r,
+                ).unwrap();
+                r.unwrap()
+            };
+            let arg_bytes = (N as u64) * 64 + 256;
+            let args_up = mk_buf(arg_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let args_def = mk_buf(arg_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let gargs_up = mk_buf(arg_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let gargs_def = mk_buf(arg_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let scratch = mk_buf(64 << 10, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let ib_buf = mk_buf(64 << 10, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let ts_rb = mk_buf(256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut qheap: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 16,
+                        NodeMask: 0,
+                    },
+                    &mut qheap,
+                )
+                .unwrap();
+            let qheap = qheap.unwrap();
+            let mut rt: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut rt,
+            ).unwrap();
+            let rt = rt.unwrap();
+            let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() }).unwrap();
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&rt, None, rtv);
+
+            let s_va = scratch.GetGPUVirtualAddress();
+            let ib_va = ib_buf.GetGPUVirtualAddress();
+            let mut p = std::ptr::null_mut();
+            args_up.Map(0, None, Some(&mut p)).unwrap();
+            let u = std::slice::from_raw_parts_mut(p.cast::<u32>(), (arg_bytes / 4) as usize);
+            u.fill(0);
+            for i in 0..N {
+                let b = i * 16;
+                u[b..b + 4].copy_from_slice(&[0, 1, 2, 0]);
+                u[b + 4] = s_va as u32;
+                u[b + 5] = (s_va >> 32) as u32;
+                u[b + 6] = s_va as u32;
+                u[b + 7] = (s_va >> 32) as u32;
+                u[b + 8..b + 11].copy_from_slice(&[1, 1, 1]);
+            }
+            args_up.Unmap(0, None);
+            let mut gp = std::ptr::null_mut();
+            gargs_up.Map(0, None, Some(&mut gp)).unwrap();
+            let gu = std::slice::from_raw_parts_mut(gp.cast::<u32>(), (arg_bytes / 4) as usize);
+            gu.fill(0);
+            for i in 0..N {
+                let b = i * 16;
+                // Exact packed_metas layout: +8 vs_srv(ib_va), +16 DrawIndexed(3,1,0,0,0)
+                gu[b + 2] = ib_va as u32;
+                gu[b + 3] = (ib_va >> 32) as u32;
+                gu[b + 4..b + 9].copy_from_slice(&[3, 1, 0, 0, 0]);
+            }
+            gargs_up.Unmap(0, None);
+            list.CopyBufferRegion(&args_def, 0, &args_up, 0, arg_bytes);
+            list.CopyBufferRegion(&gargs_def, 0, &gargs_up, 0, arg_bytes);
+            list.ResourceBarrier(&[
+                transition(&args_def, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                transition(&gargs_def, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+            ]);
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            fence_val += 1;
+            queue.Signal(&fence, fence_val).unwrap();
+            if fence.GetCompletedValue() < fence_val {
+                fence.SetEventOnCompletion(fence_val, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            }
+
+            let mut run_case = |label: &str, f: &mut dyn FnMut(&ID3D12GraphicsCommandList)| {
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, None).unwrap();
+                list.SetComputeRootSignature(&cs.root);
+                list.SetPipelineState(&cs.pso);
+                list.SetComputeRoot32BitConstants(0, 4, [0u32, 1, 2, 0].as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, s_va);
+                list.SetComputeRootUnorderedAccessView(2, s_va);
+                list.SetGraphicsRootSignature(&gfx_root);
+                list.SetPipelineState(&gfx_pso);
+                list.SetGraphicsRootShaderResourceView(0, ib_va);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: 4.0, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: 4, bottom: 1, ..Default::default() }]);
+                list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+                let ib = D3D12_INDEX_BUFFER_VIEW { BufferLocation: ib_va, SizeInBytes: 64 << 10, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT };
+                list.IASetIndexBuffer(Some(&ib));
+                list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                let t0 = std::time::Instant::now();
+                f(&list);
+                let cpu_ms = t0.elapsed().as_secs_f64() * 1e3;
+                list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &ts_rb, 0);
+                list.Close().unwrap();
+                let cl: ID3D12CommandList = list.cast().unwrap();
+                queue.ExecuteCommandLists(&[Some(cl)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                if fence.GetCompletedValue() < fence_val {
+                    fence.SetEventOnCompletion(fence_val, event).unwrap();
+                    WaitForSingleObject(event, INFINITE);
+                }
+                let mut tp = std::ptr::null_mut();
+                ts_rb.Map(0, None, Some(&mut tp)).unwrap();
+                let ts = std::slice::from_raw_parts(tp.cast::<u64>(), 2);
+                let gpu_ms = (ts[1].saturating_sub(ts[0])) as f64 / freq * 1e3;
+                ts_rb.Unmap(0, None);
+                eprintln!("RX580 EI bench [{label:48}]: cpu_rec={cpu_ms:6.2} ms | gpu={gpu_ms:7.2} ms ({:5.2} us/draw)", gpu_ms * 1e3 / N as f64);
+            };
+            // Warmup + measure all 7 cases:
+            run_case("1. plain Dispatch EI(1) x6500", &mut |l| {
+                for i in 0..N { l.ExecuteIndirect(&sig_disp_plain, 1, &args_def, (i as u64) * 64 + 32, None, 0); }
+            });
+            run_case("2. [RootUAV, Dispatch] EI(1) x6500", &mut |l| {
+                for i in 0..N { l.ExecuteIndirect(&sig_disp_uav, 1, &args_def, (i as u64) * 64 + 24, None, 0); }
+            });
+            run_case("3. [Const4, UAV, UAV, Dispatch] EI(1) x6500", &mut |l| {
+                for i in 0..N { l.ExecuteIndirect(&sig_disp_full, 1, &args_def, (i as u64) * 64, None, 0); }
+            });
+            run_case("4. [Const4, UAV, UAV, Dispatch] EI(26) x250", &mut |l| {
+                for i in (0..N).step_by(BATCH) { l.ExecuteIndirect(&sig_disp_full, BATCH as u32, &args_def, (i as u64) * 64, None, 0); }
+            });
+            run_case("5. plain DrawIndexed EI(1) x6500", &mut |l| {
+                for i in 0..N { l.ExecuteIndirect(&sig_draw_plain, 1, &gargs_def, (i as u64) * 64 + 16, None, 0); }
+            });
+            run_case("6. [RootSRV, DrawIndexed] EI(1) x6500", &mut |l| {
+                for i in 0..N { l.ExecuteIndirect(&sig_draw_srv, 1, &gargs_def, (i as u64) * 64 + 8, None, 0); }
+            });
+            run_case("7. [RootSRV, DrawIndexed] EI(26) x250", &mut |l| {
+                for i in (0..N).step_by(BATCH) { l.ExecuteIndirect(&sig_draw_srv, BATCH as u32, &gargs_def, (i as u64) * 64 + 8, None, 0); }
+            });
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
     }
 
     /// What clamps of a frame cost on the card one by one and in batches

@@ -501,6 +501,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipelines a draw or dispatch is waiting on (not the background ones).
+#[cfg(windows)]
+pub(crate) fn wanted() -> u64 {
+    make::wanted()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -593,10 +599,12 @@ fn skips_read() -> u32 {
             crate::read_live_audio(text);
             crate::igpu_fg::read_live(text);
             crate::frame::cap::read_live(text);
+            crate::frame::dt_clamp::read_live(text);
             #[cfg(windows)]
             crate::host::read_live_mesh_batch(text);
             crate::compose::read_live(text);
             make::read_live_wait(text);
+            prep::read_live(text);
             crate::switch::read_live(text);
             crate::cores::live_updated();
             tracing::info!(shaders = all.len(), "draws and dispatches left out (VICTORY_SKIP_PIPELINES, VICTORY_SKIP_FILE)");
@@ -626,6 +634,19 @@ fn skips_read() -> u32 {
     SKIPS_READ.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether any shader in `shaders` is permanently skipped (`%0` in skip list).
+/// Used by boot-time precompile so skipped RT/fog/killfx pipelines do not
+/// consume compile time or AMD `DxCache` space.
+#[cfg(windows)]
+pub(crate) fn any_shader_skipped_always(shaders: &[Arc<Shader>]) -> bool {
+    let _ = skips_read();
+    let skips = SKIPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(skips) = skips.as_ref() else {
+        return false;
+    };
+    shaders.iter().any(|s| skips.get(&s.hash) == Some(&0))
+}
+
 /// The shader of `p` that is left out, and one frame in how many it runs in
 /// (0: none).
 #[cfg(windows)]
@@ -635,6 +656,35 @@ fn skipped_shader(p: &Pipeline) -> Option<(&str, u32)> {
     p.shaders.iter().find_map(|shader| Some((shader.hash.as_str(), *skips.get(&shader.hash)?)))
 }
 
+/// Strand-hair shaders (`VS_HairStrandGeometry` x6, `PS_HairStrandGBuffer` x2,
+/// `PS_HairStrandVBuffer` x1): live opt-in skip on NVIDIA hosts via
+/// `@skip_strand_hair=1` (startup default `VICTORY_SKIP_STRAND_HAIR=1`, default
+/// OFF; AMD hosts untouched).
+/// CREDITS: ReTerryDavis/ReVIctory PR #227 (commit d0c1851, GPL-3).
+#[cfg(windows)]
+const STRAND_HAIR_SHADERS: [&str; 9] = [
+    "f9f378aa4d487320",
+    "e38865315b050ed9",
+    "643101624bd14159",
+    "1df91ec81a678fd0",
+    "ae6c164eea5aa84b",
+    "43cfb5b69105e332",
+    "0ce887704e52e51d",
+    "4454eab1bf64eca9",
+    "2d0cace65bc05bb2",
+];
+
+#[cfg(windows)]
+fn skip_strand_hair_on() -> bool {
+    if !crate::live_off!(crate::switch::LiveFlag::SkipStrandHair, "VICTORY_SKIP_STRAND_HAIR") {
+        return false;
+    }
+    static IS_NV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_NV.get_or_init(|| {
+        crate::host::host().is_some_and(|h| crate::indirect::nvidia(&h.device))
+    })
+}
+
 /// Whether what `this` draws or dispatches is left out (see [`SKIPS`]) this
 /// frame. The answer is kept on the pipeline for as long as the hashes stay
 /// the same: 1 in the lowest four bits where it runs always, else one frame
@@ -642,8 +692,17 @@ fn skipped_shader(p: &Pipeline) -> Option<(&str, u32)> {
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     use std::sync::atomic::Ordering;
+    if this.is_null() {
+        return false;
+    }
     let read = skips_read();
-    if read == 0 || this.is_null() {
+    if skip_strand_hair_on() {
+        let p = pipeline(this);
+        if p.shaders.iter().any(|s| STRAND_HAIR_SHADERS.contains(&s.hash.as_str())) {
+            return true;
+        }
+    }
+    if read == 0 {
         return false;
     }
     let p = pipeline(this);
@@ -717,7 +776,12 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = {
+        // Trigger boot-time precompile of the used pipeline set once on the
+        // title's first pipeline creation (deduplicated via `make::shared`).
+        make::start_boot_warm();
+        make::shared(make::Pending::new(shaders.clone(), graphics))
+    };
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -916,7 +980,24 @@ mod library;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
+pub mod prep;
+#[cfg(windows)]
 pub(crate) mod samplers;
+
+/// Whether the boot/resumed pipeline preparation controller is currently
+/// holding title input (`prep::holding_input`).
+#[cfg(windows)]
+pub fn holding_input() -> bool {
+    prep::holding_input()
+}
+
+/// Requests skipping the current pipeline preparation wait (Enter / A),
+/// releasing title input while remaining pipelines keep compiling in the
+/// background.
+#[cfg(windows)]
+pub fn request_skip_prep() -> bool {
+    prep::request_skip()
+}
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

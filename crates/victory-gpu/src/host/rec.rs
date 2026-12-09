@@ -17,15 +17,15 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Whether barriers are held now (`VICTORY_JOIN_BARRIERS=1`, or its phase
-/// of `VICTORY_AB`).
+/// Whether barriers are held now (`VICTORY_JOIN_BARRIERS=0` disables; default ON,
+/// or its phase of `VICTORY_AB`).
 pub(crate) fn on() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_BARRIERS") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS").is_none_or(|v| v != "0"))
 }
 
 /// Barriers held. Their resources are borrowed: the list's states hold the
@@ -77,11 +77,22 @@ impl Rec {
             held.0.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
+        let mut has_global_uav = held.0.iter().any(is_global_uav);
         // SAFETY: a plain copy of the descriptions; nothing is released
         // through them (their pointers are borrowed, `ManuallyDrop`).
-        held.0.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        for b in barriers {
+            if is_global_uav(b) {
+                if has_global_uav {
+                    continue;
+                }
+                has_global_uav = true;
+            }
+            held.0.push(unsafe { std::ptr::read(b) });
+        }
         STATS[0].fetch_add(1, Relaxed);
-        self.any.store(true, Relaxed);
+        if !held.0.is_empty() {
+            self.any.store(true, Relaxed);
+        }
     }
 
     /// What is held goes to the list, in one call.
@@ -99,13 +110,22 @@ impl Rec {
     }
 }
 
-/// The resource a state change or aliasing names (its interface pointer).
+/// Whether `b` is a global (`pResource == NULL`) UAV barrier.
+fn is_global_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    // SAFETY: union arm matches `b.Type`; borrowed pointer read.
+    unsafe {
+        b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && b.Anonymous.UAV.pResource.is_none()
+    }
+}
+
+/// The resource a state change, aliasing or targeted UAV barrier names (its interface pointer).
 fn named(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
     // SAFETY: the union's member is the one `Type` says; a pointer read.
     unsafe {
         let p: Option<&ID3D12Resource> = match b.Type {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => b.Anonymous.Transition.pResource.as_ref(),
             D3D12_RESOURCE_BARRIER_TYPE_ALIASING => b.Anonymous.Aliasing.pResourceAfter.as_ref(),
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => b.Anonymous.UAV.pResource.as_ref(),
             _ => None,
         };
         p.map(|r| windows::core::Interface::as_raw(r) as usize)

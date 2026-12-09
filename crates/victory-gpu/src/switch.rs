@@ -105,10 +105,97 @@ pub(crate) enum LiveFlag {
     // 12-04 hitches: our streaming (DirectStorage) workers run below normal,
     // level with the title's job threads (`crate::cores::stream_priority`).
     StreamLow = 52,
+    // 12-07: a texture made or released makes only its own cached views stale
+    // (`crate::descriptor::host::bump_resource_views`), not every thread's
+    // whole per-frame view cache.
+    ViewCacheFine = 53,
+    // 12-07: a guarded texture is hashed on its turn once a frame, not at
+    // every refresh of that frame (`crate::texture`, `VICTORY_TEX_HASH_ONCE`).
+    TexHashOnce = 54,
+    // 12-07 GPU6: Wave64 [numthreads(8,8,1)] + groupshared LDS tiled gather
+    // and targeted UAV barriers in `ambient.rs` (`VICTORY_AMBIENT_FAST`).
+    AmbientFast = 55,
+    // 12-07 GPU6: replace global UAV_BARRIER(NULL) in `indirect::open_batch`
+    // and `record_clamp_emu` with targeted per-source/budget UAV barriers
+    // (`VICTORY_INDCLAMP_TARGETED`).
+    IndclampTargeted = 56,
+    // 12-07 GPU6: targeted per-buffer UAV barriers + read-only skips for
+    // enhanced buffer barrier groups (`VICTORY_BUF_BARRIER_TARGETED`).
+    BufBarrierTargeted = 57,
+    // 12-07 GPU7: exact-size GPU bump-packing for indexed + compacted indirect
+    // emulated mesh draws with one bank-wide index buffer per flush and
+    // `@mesh_multi_ei` coalescing (`VICTORY_MESH_PACKED_IDX`, 0 DXIL rebuilds).
+    MeshPackedIdx = 58,
+    // 12-07 GPU8: CPU `State::tables()` fast path — cross-frame fine-invalidated
+    // `ListViews`, per-list `direct_ready` cache, single-lookup `make_listed_fast`,
+    // direct CBV short-circuit, single-lane fast `RecordHash`, and per-draw
+    // `DescCopyBatch` flush (`VICTORY_TABLES_FAST`, default ON since 12-07,
+    // see `descriptor::host::tables_fast_on`).
+    TablesFast = 59,
+    // 12-07 GPU8 Part B: set x86_64 FTZ|DAZ (`MXCSR |= 0x8040`) on title threads,
+    // matching Xbox Series console denormal handling (`VICTORY_DENORMALS`, default OFF).
+    Denormals = 60,
+    // 12-07 GPU8 Part B: ignore attempts by the title to disable Windows wake-up
+    // priority boost (`VICTORY_PRIORITY_BOOST`, default OFF).
+    PriorityBoost = 61,
+    // 12-07 GPU9: runtime hand-written HLSL shader replacement (`shader-replace/`
+    // folder, `VICTORY_SHADER_REPLACE`, default ON since 12-07, `VICTORY_AB`-compatible).
+    ShaderReplace = 62,
+    // 12-08: direct placed-buffer fast path under `@tables_fast=1` — thread-local
+    // append-only shape cache, 2-hit promotion filter so transient ring-buffer
+    // placed views write directly without polluting `made_persistent`, and
+    // single-lookup shadow refresh (`VICTORY_PLACED_BUF_FAST`, default ON).
+    PlacedBufFast = 63,
+    // 12-08: mix full 64 KiB page index when picking a guarded texture's
+    // 1-in-8 hash turn so 512 KiB+ aligned textures do not all collide on
+    // `frame % 8 == 0` (`VICTORY_TEX_TURN_SPREAD`, default ON).
+    TexTurnSpread = 64,
+    // 12-08: pace steady-state bindless texture uploads after initial world
+    // load settles (disables in-world 3x catchup and caps per-frame upload
+    // bytes/ms; `VICTORY_TEX_PACE`, default OFF).
+    TexPace = 65,
+    // 12-08: 4 GB VRAM safety guard (adaptive target reserve, over-budget fast
+    // dedicated eviction, transient-OOM texture retry, and small face/head
+    // texture admission reserve; `VICTORY_VRAM_4GB_GUARD`, auto-ON <= 4.5 GiB).
+    Vram4gbGuard = 66,
+    // FORKS-SWEEP (ReVIctory 843b15e): preserve `let_go_idle` sweep cursor on early exit.
+    SweepCursorFix = 67,
+    // FORKS-SWEEP (larp-amd PR #323 / 40a2ad9): semaphore cap on concurrent archive file reads.
+    DstorageFileReads = 68,
+    // FORKS-SWEEP (DanShag/deVIant 52d90c3): upgrade 0x14 point-mip bilinear static samplers to 0x15.
+    LutSamplerFix = 69,
+    // FORKS-SWEEP (ReVIctory PR #227 / d0c1851): skip the 9 strand-hair shaders on NVIDIA hosts.
+    SkipStrandHair = 70,
+    // FORKS-SWEEP (Darner bc1fc80 / larpcity 81f6c0e): whole-group-fits indirect clamp fast path.
+    ClampFits = 71,
+    // FORKS-SWEEP (larp-gtx-edition e97fe39): update square depth-only shadow maps every other frame.
+    HalfShadow = 72,
+    // FORKS-SWEEP (Nextena 4ad8d05): Tier-1 hardware VRS (2x1/2x2) on 3D color+depth passes.
+    VrsTier1 = 73,
+    // FORKS-SWEEP (Darner 1712fee / larpcity 6308c71): tiered WDDM SetResidencyPriority.
+    ResidencyPriority = 74,
+    // FORKS-SWEEP (Nextena b0c73bd): back off futile 1 s pressure trims for 10 s.
+    TrimBackoff = 75,
+    // 12-08: fix shiny/wet indoor floors and glowing blue-white eyes under no-RT:
+    // fix Resolve depth slot (0,464 stencil -> 0,688 depth), cache per-pixel
+    // stencil bit-3 interior mask, clamp rough-specular GI (1,160/168) and
+    // smooth reflections (CS_TemporalResolve*_Opaque via execute_indirect) on
+    // interior pixels (`VICTORY_FLOOR_GLOSS_FIX`, default ON).
+    FloorGlossFix = 76,
+    // 12-08: prevent black/brown screen collapse when looking down / away from sun:
+    // upward-only jump in `mean()`, default floor 0.04 when `VICTORY_AMBIENT_FLOOR`
+    // is unset, NaN/Inf sanitization, and floor-guarded `top` clamp in `raise()`
+    // (`VICTORY_AMBIENT_SAFE`, default ON).
+    AmbientSafe = 77,
+    // 12-08: prevent grey screen / missing pause menu when two-plane UI composer
+    // rejects a plane or fails to build/record: warn loudly and fall back to
+    // drawing the UI overlay directly onto the scene (`VICTORY_UI_PLANE_FALLBACK`,
+    // default ON).
+    UiPlaneFallback = 78,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 53;
+const LIVE_COUNT: usize = 79;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -165,6 +252,32 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("barrier_test_indirect", LiveFlag::BarrierTestIndirect),
     ("coming_at_submit", LiveFlag::ComingAtSubmit),
     ("stream_low", LiveFlag::StreamLow),
+    ("view_cache_fine", LiveFlag::ViewCacheFine),
+    ("tex_hash_once", LiveFlag::TexHashOnce),
+    ("ambient_fast", LiveFlag::AmbientFast),
+    ("indclamp_targeted", LiveFlag::IndclampTargeted),
+    ("buf_barrier_targeted", LiveFlag::BufBarrierTargeted),
+    ("mesh_packed_idx", LiveFlag::MeshPackedIdx),
+    ("tables_fast", LiveFlag::TablesFast),
+    ("denormals", LiveFlag::Denormals),
+    ("priority_boost", LiveFlag::PriorityBoost),
+    ("shader_replace", LiveFlag::ShaderReplace),
+    ("placed_buf_fast", LiveFlag::PlacedBufFast),
+    ("tex_turn_spread", LiveFlag::TexTurnSpread),
+    ("tex_pace", LiveFlag::TexPace),
+    ("vram_4gb_guard", LiveFlag::Vram4gbGuard),
+    ("sweep_cursor_fix", LiveFlag::SweepCursorFix),
+    ("dstorage_file_reads", LiveFlag::DstorageFileReads),
+    ("lut_sampler_fix", LiveFlag::LutSamplerFix),
+    ("skip_strand_hair", LiveFlag::SkipStrandHair),
+    ("clamp_fits", LiveFlag::ClampFits),
+    ("half_shadow", LiveFlag::HalfShadow),
+    ("vrs_tier1", LiveFlag::VrsTier1),
+    ("residency_priority", LiveFlag::ResidencyPriority),
+    ("trim_backoff", LiveFlag::TrimBackoff),
+    ("floor_gloss_fix", LiveFlag::FloorGlossFix),
+    ("ambient_safe", LiveFlag::AmbientSafe),
+    ("ui_plane_fallback", LiveFlag::UiPlaneFallback),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.
@@ -267,6 +380,17 @@ impl LiveFlag {
             Self::PlacedMirror => "VICTORY_PLACED_MIRROR",
             Self::PoolTight => "VICTORY_POOL_TIGHT",
             Self::PlacedTitle => "VICTORY_PLACED_TITLE",
+            Self::AmbientFast => "VICTORY_AMBIENT_FAST",
+            Self::IndclampTargeted => "VICTORY_INDCLAMP_TARGETED",
+            Self::BufBarrierTargeted => "VICTORY_BUF_BARRIER_TARGETED",
+            Self::TablesFast => "VICTORY_TABLES_FAST",
+            Self::Denormals => "VICTORY_DENORMALS",
+            Self::PriorityBoost => "VICTORY_PRIORITY_BOOST",
+            Self::ShaderReplace => "VICTORY_SHADER_REPLACE",
+            Self::PlacedBufFast => "VICTORY_PLACED_BUF_FAST",
+            Self::TexTurnSpread => "VICTORY_TEX_TURN_SPREAD",
+            Self::TexPace => "VICTORY_TEX_PACE",
+            Self::Vram4gbGuard => "VICTORY_VRAM_4GB_GUARD",
             _ => return None,
         })
     }
@@ -616,6 +740,18 @@ pub(crate) fn live_or(flag: LiveFlag, env_default: bool) -> bool {
     }
 }
 
+/// Explicit `@<key>=0|1` override if set in `skip.txt`, else `None`.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn live_override(flag: LiveFlag) -> Option<bool> {
+    match LIVE_FLAGS[flag as usize].load(Relaxed) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
 /// Full live switch resolution with precedence:
 /// 1. Explicit per-flag `@<key>=0|1` in `skip.txt`
 /// 2. Explicit per-flag `VICTORY_<ENV>=0|1` env var (`Some(bool)`)
@@ -651,6 +787,19 @@ macro_rules! live_off {
         static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         let env_ov = *ENV.get_or_init(|| $crate::switch::env_override($env));
         $crate::switch::resolve_live($flag, env_ov)
+    }};
+}
+
+/// Live-overridable default-ON switch: checks `@<key>` in `skip.txt`, then
+/// cached `VICTORY_<ENV>` env var (ON unless `"0"`), else `true`.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! live_on {
+    ($flag:expr, $env:literal) => {{
+        static ENV_DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let default = *ENV_DEFAULT.get_or_init(|| std::env::var_os($env).is_none_or(|v| v != "0"));
+        $crate::switch::live_or($flag, default)
     }};
 }
 

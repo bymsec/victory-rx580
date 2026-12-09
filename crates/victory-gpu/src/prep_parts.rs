@@ -347,12 +347,44 @@ impl Drop for Scope {
     }
 }
 
+/// Parts of `Part::Copies` on the submitting thread (12-07: 20 ms a frame of
+/// its 39 with nothing finer): card steps, card record, gather, plans,
+/// deferred runs, tail, placed copies.
+static COPY_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(crate) const COPY_CARD_STEPS: usize = 0;
+pub(crate) const COPY_CARD_RECORD: usize = 1;
+pub(crate) const COPY_GATHER: usize = 2;
+pub(crate) const COPY_PLANS: usize = 3;
+pub(crate) const COPY_DEFERRED: usize = 4;
+pub(crate) const COPY_TAIL: usize = 5;
+pub(crate) const COPY_PLACED: usize = 6;
+
+/// [`stop`] into `Part::Copies`, also counted as copy part `idx`.
+#[inline(always)]
+pub(crate) fn stop_copy(idx: usize, since: u64) {
+    if since == 0 {
+        return;
+    }
+    let dt = qpc().saturating_sub(since);
+    COPY_SPLIT[idx].fetch_add(dt, Relaxed);
+    add_ticks(Part::Copies, dt);
+}
+
 /// Emits per-frame breakdown lines at the frame-rate cadence (1 line/sec).
 pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
     }
     let scale = 1000.0 / (freq() * frames);
+    crate::texture::rstat::line(frames);
+    crate::host::aside::line(frames);
+    {
+        let c = COPY_SPLIT.each_ref().map(|a| a.swap(0, Relaxed) as f64 * scale);
+        tracing::info!(
+            "copies parts per frame (VICTORY_PREP_PARTS=1): card steps {:.1}, card record (sender) {:.1}, gather {:.1}, refreshes+plans {:.1}, deferred runs {:.1}, tail (fill, flush, snapshots) {:.1}, card before + placed {:.1}",
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6]
+        );
+    }
     let ms = |p: Part| TOTALS[p as usize].swap(0, Relaxed) as f64 * scale;
 
     let rec_state = ms(Part::RecState);

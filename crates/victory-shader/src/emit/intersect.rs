@@ -315,9 +315,19 @@ impl<'a> Lower<'a> {
     /// `(pointer >> 3) << 6`.
     fn bvh_address(&mut self, word0: V, word1: V, pointer: V, pointer_high: Option<V>) -> (V, V) {
         let c = self.cur;
-        let i64t = self.s.m.int(64);
         let (zero, byte) = (self.s.m.i32(0), self.s.m.i32(0xff));
         let base_high = self.s.m.bin(c, Bin::And, word1, byte);
+        if !super::host_int64() {
+            let k8 = self.s.m.i32(8);
+            let k3 = self.s.m.i32(3);
+            let k6 = self.s.m.i32(6);
+            let (b_lo, b_hi) = self.shift64_32(word0, base_high, k8, Bin::Shl);
+            let (p_lo, p_hi) = self.shift64_32(pointer, pointer_high.unwrap_or(zero), k3, Bin::LShr);
+            let (p_lo, p_hi) = self.shift64_32(p_lo, p_hi, k6, Bin::Shl);
+            let (lo, hi, _) = self.add64_32(b_lo, b_hi, p_lo, p_hi);
+            return (lo, hi);
+        }
+        let i64t = self.s.m.int(64);
         let base = self.join64(word0, base_high);
         let k8 = self.s.m.int_const(i64t, 8);
         let base = self.s.m.bin(c, Bin::Shl, base, k8);

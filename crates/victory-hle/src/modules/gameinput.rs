@@ -761,7 +761,7 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, mnk_pad, overlay) = {
+        let (mut pads, mut keys, mut mouse, mut mnk_pad, mut overlay) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
@@ -770,6 +770,47 @@ impl Hub {
             let overlay = source.overlay(&pads, &keys);
             (pads, keys, mouse, mnk_pad, overlay)
         };
+        // Hold title input while the boot/resumed pipeline prep screen is shown;
+        // a fresh Enter or Gamepad A press skips the wait and lets the rest compile
+        // in the background, eating the key briefly so it never clicks a menu item.
+        #[cfg(windows)]
+        {
+            static PREV_SKIP: AtomicBool = AtomicBool::new(false);
+            static EAT_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+            let holding = victory_gpu::pipeline::holding_input();
+            let enter_down = keys.iter().any(|k| k.virtual_key == 0x0D);
+            let pad_a_down = pads.iter().flatten().any(|p| p.buttons & A != 0)
+                || mnk_pad.is_some_and(|p| p.buttons & A != 0);
+            let skip_down = enter_down || pad_a_down;
+            let was_down = PREV_SKIP.swap(skip_down, Ordering::Relaxed);
+            if holding && skip_down && !was_down && victory_gpu::pipeline::request_skip_prep() {
+                *lock(&EAT_UNTIL) = Some(Instant::now() + Duration::from_millis(300));
+            }
+            let eating = {
+                let mut guard = lock(&EAT_UNTIL);
+                if let Some(until) = *guard {
+                    if Instant::now() < until || skip_down {
+                        true
+                    } else {
+                        *guard = None;
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if holding || eating {
+                for pad in pads.iter_mut().flatten() {
+                    *pad = PadState::default();
+                }
+                keys.clear();
+                mouse = MouseState::default();
+                if mnk_pad.is_some() {
+                    mnk_pad = Some(PadState::default());
+                }
+                overlay = PadOverlay::default();
+            }
+        }
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse, mnk_pad, overlay);

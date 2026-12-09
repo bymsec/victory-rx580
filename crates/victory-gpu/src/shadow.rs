@@ -6882,7 +6882,17 @@ thread_local! {
 /// buffers), [`SPAN_MRU`] caches `(k_start, next_start, e_end)` so every offset
 /// inside a hot buffer hits without touching the global `BUFFERS` RwLock.
 fn shadow_mru_on() -> bool {
-    crate::live_off!(crate::switch::LiveFlag::ShadowMru, "VICTORY_SHADOW_MRU")
+    if let Some(ov) = crate::switch::live_override(crate::switch::LiveFlag::ShadowMru) {
+        return ov;
+    }
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(on) = *ENV.get_or_init(|| {
+        std::env::var("VICTORY_SHADOW_MRU").ok().map(|v| v.trim() != "0")
+    }) {
+        return on;
+    }
+    crate::descriptor::host::placed_buf_fast_on()
+        || crate::live_off!(crate::switch::LiveFlag::ShadowMru, "VICTORY_SHADOW_MRU")
 }
 
 const SPAN_MRU_LEN: usize = 8;

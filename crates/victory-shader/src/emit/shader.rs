@@ -180,6 +180,36 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Exclusive upper bound of directly mirrored title slots on capped NVIDIA
+/// heaps (fix by Taliban). Zero means no guard (always 0 on AMD / uncapped
+/// hosts). Runtime-generated tables use a different address provenance and
+/// retain their indices in the dynamic reserve.
+static NVIDIA_TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Configures [`NVIDIA_TITLE_LIMIT`] from host view-heap probing.
+pub fn set_nvidia_title_limit(first_dynamic: u32) {
+    NVIDIA_TITLE_LIMIT.store(first_dynamic, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NVIDIA_TITLE_GUARD_HERE: std::cell::Cell<Option<(u32, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The exclusive title boundary and permanent null index on capped NVIDIA
+/// heaps (by Taliban). Set by the host before any translation; never active
+/// on uncapped / AMD hosts.
+pub fn nvidia_title_guard() -> Option<(u32, u32)> {
+    #[cfg(test)]
+    if let Some(bounds) = NVIDIA_TITLE_GUARD_HERE.get() {
+        return Some(bounds);
+    }
+    let first = NVIDIA_TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    let null = view_heap_limit();
+    (first != 0 && first < null).then_some((first, null))
+}
+
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
 ///
 /// A buffer a shader picks from the heap by an index it computes is read as raw bytes whatever

@@ -16,7 +16,10 @@ use victory_hle::known_pipelines as known;
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
-const LONGEST: Duration = Duration::from_secs(180);
+/// 12-08: 180 s was too short: ActivateRays (39f0e9aeb156a61c) needs 2-3 min
+/// on an idle RX 580 and more with every core busy. Runs ignore "hung" lines
+/// (see `bad_keys` in victory-gpu), warm still skips them next time.
+const LONGEST: Duration = Duration::from_secs(600);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;

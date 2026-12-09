@@ -51,6 +51,10 @@ class Item
     public bool GameStep;       // oyun adimi: deger ms, iki komutun okudugu sabit degisir
     public bool Smooth;         // akici hareket: kare suresi yumusatma kancasi (1 acik, 0 oyunun kendisi)
     public int[] Mul;           // DUNYA: LOD olcek blogunun (0xa15e100, 32 float) bu kayitlarini carpar
+    // Kalite seviyesi (0 dusuk .. 3 ultra): oyunun kalite ayarlayicisinin yazdigi degerler (seviyeye gore tablo)
+    // ve ayar fonksiyonunda baslaticinin "xor ecx, ecx" yamasi olan okumalar (menu "mov ecx, seviye" yazar).
+    public (long Rva, float[] Vals, bool Byte)[] QTab;
+    public long[] QSites;
     public bool DefOff;         // gecis grubu: yeni kurulumda kapali mi
     public string Def;          // sayi ayari: yeni kurulumdaki deger (aciklamanin altinda gosterilir)
     public Action Run;          // eylem
@@ -106,9 +110,48 @@ sealed class LogTail
         foreach (var line in text[..last].Split('\n')) Line(line);
     }
 
+    // TIMING page (12-07): where a frame's milliseconds go, from the engine's per-frame log lines.
+    static readonly Regex TFrame = new(@"([0-9.]+) fps, ([0-9.]+) ms/frame \(([0-9.]+) preparing: copies ([0-9.]+) ms ([0-9.]+) MB, textures ([0-9.]+) ms [0-9.]+ MB; [0-9.]+ on the GPU; ([0-9.]+) copying back.*?heap buffers [0-9.]+ passes ([0-9.]+) ms", RegexOptions.Compiled);
+    static readonly Regex TThin = new(@"\(VICTORY_THIN\): ([0-9.]+) in ([0-9.]+) ms", RegexOptions.Compiled);
+    static readonly Regex TSubmit = new(@"that thread worked ([0-9.]+) ms; threads of the title waited [0-9.]+ ms for room in the line, ([0-9.]+) ms at presents", RegexOptions.Compiled);
+    static readonly Regex TSync = new(@"([0-9.]+) whose record was new and was mirrored.*?first, ([0-9.]+) ms \(([0-9.]+) ms waited for\).*?([0-9.]+) making", RegexOptions.Compiled);
+    static readonly Regex TCard = new(@"nothing of ours queued ([0-9.]+) ms \(the card about ([0-9.]+)% busy", RegexOptions.Compiled);
+    static readonly Regex TTex = new(@"texture refreshes per frame, all threads: ([0-9.]+) ms", RegexOptions.Compiled);
+    static readonly Regex TRelay = new(@"and was ([0-9.]+) ms landing in all", RegexOptions.Compiled);
+    static readonly Regex TGuard = new(@"faults opened under the shared lock ([0-9.]+) \(([0-9.]+) ms waiting", RegexOptions.Compiled);
+    static readonly Regex TShadow = new(@"shader writes looked for on the CPU per frame: .*?, ([0-9.]+) MB in (\d+) ranges of title buffers", RegexOptions.Compiled);
+    static readonly Regex TPresent = new(@"times between presents over \d+ frames: shortest ([0-9.]+) ms, median ([0-9.]+), 95th percentile ([0-9.]+), 99th ([0-9.]+), longest ([0-9.]+)", RegexOptions.Compiled);
+    public double TFps, TMs, TPrep, TCopies, TCopiesMb, TTextures, TCopyBack, THeapBuf;
+    public double TThinCalls, TThinMs, TSubmitMs, TTitleWait, TSyncNew, TSyncMs, TSyncWait, TSyncMaking;
+    public double TCardIdle, TCardBusy, TTexMs, TRelayMs, TGuardFaults, TGuardMs, TShadowMb, TShadowRanges;
+    public double TPresMed, TPres95, TPresMax;
+    public DateTime TSeen;
+
+    static double D(Group g) => double.Parse(g.Value, CultureInfo.InvariantCulture);
+
+    void Timing(string s)
+    {
+        Match m;
+        if (s.Contains("ms/frame") && (m = TFrame.Match(s)).Success)
+        {
+            TFps = D(m.Groups[1]); TMs = D(m.Groups[2]); TPrep = D(m.Groups[3]); TCopies = D(m.Groups[4]); TCopiesMb = D(m.Groups[5]);
+            TTextures = D(m.Groups[6]); TCopyBack = D(m.Groups[7]); THeapBuf = D(m.Groups[8]); TSeen = DateTime.Now;
+        }
+        else if (s.Contains("VICTORY_THIN") && (m = TThin.Match(s)).Success) { TThinCalls = D(m.Groups[1]); TThinMs = D(m.Groups[2]); }
+        else if (s.Contains("VICTORY_ASYNC_SUBMIT") && (m = TSubmit.Match(s)).Success) { TSubmitMs = D(m.Groups[1]); TTitleWait = D(m.Groups[2]); }
+        else if (s.Contains("copied into its heap as bytes") && (m = TSync.Match(s)).Success) { TSyncNew = D(m.Groups[1]); TSyncMs = D(m.Groups[2]); TSyncWait = D(m.Groups[3]); TSyncMaking = D(m.Groups[4]); }
+        else if (s.Contains("the card's clock") && (m = TCard.Match(s)).Success) { TCardIdle = D(m.Groups[1]); TCardBusy = D(m.Groups[2]); }
+        else if (s.Contains("texture refreshes per frame, all threads") && (m = TTex.Match(s)).Success) TTexMs = D(m.Groups[1]);
+        else if (s.Contains("the relay per frame") && (m = TRelay.Match(s)).Success) TRelayMs = D(m.Groups[1]);
+        else if (s.Contains("VICTORY_PORT_GUARD") && (m = TGuard.Match(s)).Success) { TGuardFaults = D(m.Groups[1]); TGuardMs = D(m.Groups[2]); }
+        else if (s.Contains("shader writes looked for on the CPU") && (m = TShadow.Match(s)).Success) { TShadowMb = D(m.Groups[1]); TShadowRanges = D(m.Groups[2]); }
+        else if (s.Contains("times between presents") && (m = TPresent.Match(s)).Success) { TPresMed = D(m.Groups[2]); TPres95 = D(m.Groups[3]); TPresMax = D(m.Groups[5]); }
+    }
+
     void Line(string s)
     {
         if (s.IndexOf('\x1b') >= 0) s = Ansi.Replace(s, "");
+        Timing(s);
         if (s.Contains("shader translated")) { Translated++; return; }
         if (s.Contains("host pipeline shaders=")) { Created++; return; }
         if (s.Contains("ms/frame"))
@@ -164,6 +207,7 @@ class Menu : Form
         .FirstOrDefault(d => File.Exists(Path.Combine(d, "skip_killfx.txt")))
         ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "rx580", "skip")));
     static readonly string SkipFile = Arg("skip", Path.Combine(State, "skip.txt"));
+    static readonly string PipePrepFile = Path.Combine(Path.GetDirectoryName(SkipFile) ?? State, "pipeprep.txt");
     static readonly string GameProcess = Arg("process", "victory");
     static readonly string LogArg = Arg("log", null);
     static readonly string CacheDir = Arg("cache", Path.Combine(Local, "OldWolf", "cache-simo"));
@@ -193,9 +237,14 @@ class Menu : Form
     const string FgFollowLauncher = "fg_follow_launcher_031";
     const string ScreenProbeRaysOn = "sptrace_sprays_on_032";
     const string RiskyOff = "risky_off_032";
+    const string PipeWait50 = "pipewait_50_smooth1";
+    const string BvhSkinRemoved = "bvhskin_removed_033";
     const int DefaultGameStepMs = 125;
     readonly HashSet<string> done = new();
     bool migrated;
+    long prepFinishToken, prepMade, prepTotal, prepPending, prepEtaS = -1, prepDxCacheMb;
+    string prepState = "";
+    bool prepSeen, prepBg = true, prepCapped;
     string lang = "en";
     bool Rtl => Loc.IsRtl(lang);
     long modBase, modSize, cacheFiles = -1, cacheBytes;
@@ -224,6 +273,8 @@ class Menu : Form
     void V(string pg, string key, string name, string note, long rva, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Rva = rva, Steps = s });
     void L(string pg, string key, string name, string note, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Live = key, Steps = s });
     void Patched(long imm, long at, string head) { var x = all[^1]; x.Imm = imm; x.ImmAt = at; x.ImmHead = head; }
+    void Q(string pg, string key, string name, string note, long[] sites, params (long, float[], bool)[] tab) =>
+        all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, QSites = sites, QTab = tab, Steps = new[] { 0f, 1f, 2f, 3f } });
     void A(string pg, string name, string note, Action a) => all.Add(new Item { Page = pg, Key = "act:" + name, Name = name, Note = note, Run = a });
     void ADyn(string pg, string key, Func<string> name, string note, Action a) => all.Add(new Item { Page = pg, Key = "act:" + key, DynamicName = name, Note = note, Run = a });
     void I(string pg, string name, string note, Func<string> val, Func<int> tone = null) => all.Add(new Item { Page = pg, Key = "info:" + name, Name = name, Note = note, Info = val, Tone = tone ?? (() => 0) });
@@ -243,7 +294,9 @@ class Menu : Form
         using (var rp = Round(new RectangleF(0, 0, Width, Height), 16)) Region = new Region(rp);
 
         const string g = "PASSES", x9 = "RISKY", m = "DISTANCE", i = "LIGHT", o = "TOOLS";
-        G(g, "bvhskin", "RT character skinning", "Ray-traced light on characters. Off: no visible change, a bit faster", true);
+        // v0.3.3 (12-08): removed "bvhskin" — all 41 shaders in skip_bvhskin.txt were raster
+        // compute skinning / VB+IB unpacking (CSComputeSkinningPedBlendShapes*, CSComputeSkinningPed*,
+        // CSUnpackVB/IB), not RT/BVH; skipping it made characters headless.
         G(g, "fog", "Clouds and fog (all)", "All clouds and fog. Off: clear sky, big fps gain");
         // 12-04: 80 draws a frame for the shadows of power lines alone (1.65 ms timed); off by default.
         G(g, "cableshadow", "Cable shadows", "Shadows of power lines. Off: a bit faster, cables stay", true);
@@ -270,13 +323,30 @@ class Menu : Form
         // game step 67 = the title's own; WORLD x1 = the title's own; live values: engine defaults.
         V(m, "lod", "Object detail distance", "How far trees, props and small details are drawn. HIGHER = more detail, slower", 0xa15e200, 0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f);
         Patched(0x224360b, 0x224360f, "8905EBABF107"); // mov eax, imm ; mov [lod], eax
-        Def("0.1");
+        Def("1"); // v0.3.3 (12-07): launcher patch writes 1.0 now (was 0.1)
         V(m, "small", "Small object culling", "Hides small objects far away. HIGHER = more hidden, faster", 0x684984c, 0.5f, 1f, 1.5f, 2f, 2.5f, 3.5f, 5f, 7f);
         Patched(0x2243657, 0x2243651, "C705F1616004"); // mov dword [small], imm
         Def("3.5");
         V(m, "veh", "Vehicle detail cut", "Simpler car models far away. HIGHER = simpler cars, faster", 0x8fe0850, 0f, 0.5f, 1f, 1.5f, 2f, 3f);
         Patched(0x2243726, 0x2243720, "C70526D1D906"); // mov dword [veh], imm
         Def("1.5");
+        // 12-05: tree and imposter quality (game settings +0x178 / +0x180; the launcher forced both to low).
+        // Tree setters 0x5eb7870 / 0x5ebb990 and imposter setter 0x5eb78d0 write these per level (tables read
+        // from the exe). Low tree quality = trees drawn at 0.1 of the object distance (live test with the user:
+        // far trees came back at ultra, no fps change seen).
+        Q(m, "treeq", "Tree quality", "Detail and draw distance of trees. 0 = low, 3 = ultra. HIGHER = trees stay longer",
+            new long[] { 0x22436ff, 0x2243715 },
+            (0x68bd13c, new[] { 0.075f, 0.075f, 0.225f, 0.3f }, false),
+            (0x68bd138, new[] { 1f, 1f, 1.5f, 2f }, false),
+            (0x7676558, new[] { 3f, 0f, 0f, 0f }, false),
+            (0x8770148, new[] { 0f, 1f, 1f, 1f }, true),
+            (0x6ba7c08, new[] { 0.1f, 0.4f, 1f, 1f }, false));
+        Def("0");
+        Q(m, "impq", "Imposter quality", "Flat stand-ins drawn for far trees. 0 = low, 3 = ultra. HIGHER = fewer gaps far away",
+            new long[] { 0x224370a },
+            (0x7676648, new[] { 0f, 0f, -1f, -1f }, false),
+            (0x68bd134, new[] { 1f, 1f, 1f, 0f }, false));
+        Def("0");
         all.Add(new Item { Page = m, Key = "step", Name = "Game speed at low fps (ms)",
             Note = "67 = the game's own: slow motion under 15 fps. 100+ = the world keeps real speed (idea: El1xr / Mandy)",
             GameStep = true, Steps = new[] { 67f, 100f, 125f, 200f } });
@@ -307,10 +377,47 @@ class Menu : Form
         // 12-02 (v0.2.8): live settings of the new exe (@sharpen, @fpscap, @pipewait).
         L(i, "sharpen", "Sharpening", "Sharper picture. 0 = off. HIGHER = sharper", 0f, 0.3f, 0.6f, 0.95f, 1.3f);
         Def("0");
-        L(i, "fpscap", "Frame limit", "Fps never goes above this, for a steadier picture. 0 = no limit", 0f, 20f, 25f, 30f);
+        // 12-07 (user): 60 / 90 / 144 added (engine accepts 10-240 since then; the limit counts real frames,
+        // frame gen's in-between frames come on top).
+        L(i, "fpscap", "Frame limit", "Fps never goes above this, for a steadier picture. 0 = no limit", 0f, 20f, 25f, 30f, 60f, 90f, 144f);
         Def("0");
         L(o, "fps_wave", "FPS boost", "1 = on, 0 = off (back to v0.2.7 if the picture breaks)", 1f, 0f);
         Def("1");
+        // v0.3.3 (12-08, user): every engine fps/stability switch that is live gets a row here, so a
+        // picture problem is found by turning rows off while playing (no rebuild, no restart).
+        const string bo = "BOOST";
+        L(bo, "shader_replace", "Hand-written shaders", "Faster rewritten cloud, fog and light shaders. 1 = on, 0 = the game's own", 0f, 1f);
+        Def("1");
+        L(bo, "tables_fast", "Fast descriptor tables", "Less CPU time preparing each draw. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "frame_view_cache", "Frame view cache", "Reuses texture views inside a frame. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "placed_buf_fast", "Fast buffer views", "Less CPU time for buffer views. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "view_cache_fine", "Fine view cache", "A changed texture only drops its own cached views. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "ambient_fast", "Fast ambient light", "Faster ambient light pass on the card. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "half_shadow", "Half-rate shadow maps", "Some shadow maps update every other frame. 1 = faster, but character shadows flicker", 0f, 1f);
+        Def("0");
+        L(bo, "clamp_fits", "Indirect fast path", "Cheaper check before indirect draws. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "residency_priority", "Video memory priority", "Tells Windows what to keep on the card first. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "tex_pace", "Texture upload pacing", "Spreads texture uploads over frames (less stutter when aiming). 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "lut_sampler_fix", "Color banding fix", "Smoother color grading. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "trim_backoff", "Memory trim backoff", "Stops useless memory trims when the PC is full. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "floor_gloss_fix", "Indoor shine fix", "Stops wet-looking floors and glowing eyes indoors. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "ambient_safe", "Dark screen guard", "Stops the screen going black or brown when looking down. 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "ui_plane_fallback", "Menu draw fallback", "Draws the menu on the picture if its own layer fails (grey screen, no pause menu). 1 = on", 0f, 1f);
+        Def("1");
+        L(bo, "max_frame_dt", "Boat physics cap (ms)", "Boats jumping at low fps? Caps game time per frame. 0 = off; under 30 fps the game runs slower", 0f, 33f, 50f);
+        Def("0");
         const string fl = "POP";
         G(fl, "hzbcpu", "CPU occluder image", "Objects vanishing? Stand still, turn this off: back = found it");
         G(fl, "hzb", "Occlusion map (all)", "Test only: off makes skin dark and patchy. Turn it back on after the test");
@@ -321,12 +428,23 @@ class Menu : Form
         G(cr, "blooddecal", "Blood decal draw", "Effect that can crash the game. Off: safer");
         G(cr, "ptfxhit", "Hit particles", "Effect that can crash the game. Off: safer");
         const string sh = ShaderPage;
+        I(sh, "Background prep progress", "boot/background precompile of used pipelines (made / total)",
+            FormatPipePrep, () => !prepSeen ? 0 : prepCapped ? 2 : prepPending > 0 ? 2 : 1);
+        A(sh, "Finish preparing pipelines now", "go back to the full wait screen until all remaining pipelines finish (zero hitches later)", () =>
+        {
+            if (prepSeen && prepPending <= 0) { Say(T("All pipelines are already prepared")); return; }
+            prepFinishToken = Math.Max(prepFinishToken + 1, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            Apply();
+            Say(T("Resuming full pipeline wait..."));
+        });
+        L(sh, "pipeprep_bg", "Background pipeline preparing", "1 = on: compile remaining used pipelines on low-priority threads after skip. 0 = pause", 0f, 1f);
+        Def("1");
         I(sh, "Pipelines being made now", "made when the game shows a new effect or model; stutter ends at 0",
             () => tail.FpsSeen ? tail.BeingMade.ToString("N0", Inv) : "-", () => !tail.FpsSeen ? 0 : tail.BeingMade > 0 ? 2 : 1);
         I(sh, "Draws waiting (per frame)", "draws without a ready pipeline are skipped: missing hair/objects",
             () => tail.FpsSeen ? tail.Dropped.ToString("N0", Inv) : "-", () => !tail.FpsSeen ? 0 : tail.Dropped > 0 ? 3 : 1);
-        L(sh, "pipewait", "Missing objects vs stutter", "How long a frame waits for new shaders (ms). HIGHER = fewer missing faces and objects, more stutter", 500f, 1000f, 2000f, 5000f);
-        Def("500");
+        L(sh, "nonlasting_wait", "Missing objects vs stutter", "How long a frame waits for new non-lasting shaders (ms). 50 = smooth, HIGHER = fewer missing objects, more stutter", 50f, 100f, 250f, 500f, 1000f, 2000f, 5000f);
+        Def("50");
         I(sh, "Pipelines compiled new", "built from scratch by the driver this run (the slow kind)",
             () => tail.Made.ToString("N0", Inv), () => tail.Made > 0 ? 2 : 0);
         I(sh, "Loaded from cache", "ready from earlier runs (fast)",
@@ -339,6 +457,42 @@ class Menu : Form
             () => tail.KnownPipes > 0 ? $"{tail.KnownPipes.ToString("N0", Inv)} / {tail.KnownShaders.ToString("N0", Inv)}" : "-");
         I(sh, "Shader cache on disk", "filled by Prepare; deleting it makes the first start very slow",
             () => cacheFiles < 0 ? "-" : $"{cacheFiles.ToString("N0", Inv)} · {(cacheBytes / 1048576.0).ToString("0", Inv)} MB", () => cacheFiles < 0 ? 0 : cacheFiles < 10000 ? 2 : 1);
+        // 12-07: TIMING page (user: "hangi ms nereye gidiyor görelim"). Values come from the run log, updated about every 5 s.
+        // 33 ms = 30 fps budget: rows over it are red, over half of it yellow.
+        const string tm = "TIMING";
+        bool seen() => tail.TSeen != default;
+        string Ms(double v) => v.ToString("0.0", Inv) + " ms";
+        int Budget(double v) => !seen() ? 0 : v > 33 ? 3 : v > 16 ? 2 : 1;
+        I(tm, "Bottleneck now", "CPU = the card waits for us (settings do not help). GPU = the card is full (lower settings help)",
+            () => !seen() ? "-" : tail.TCardIdle > 10 ? F("CPU (card idle {0} a frame)", Ms(tail.TCardIdle)) : T("GPU"),
+            () => !seen() ? 0 : tail.TCardIdle > 10 ? 3 : 2);
+        I(tm, "Frame", "time of one frame, fps and draws. 30 fps = 33 ms",
+            () => !seen() ? "-" : $"{Ms(tail.TMs)} · {tail.TFps.ToString("0.0", Inv)} fps · {tail.Draws.ToString("N0", Inv)} draws", () => Budget(tail.TMs));
+        I(tm, "GPU busy", "how full the graphics card is; the rest it waits for the CPU",
+            () => !seen() ? "-" : $"{tail.TCardBusy.ToString("0", Inv)} % · {F("idle {0}", Ms(tail.TCardIdle))}", () => !seen() ? 0 : tail.TCardBusy > 90 ? 2 : 1);
+        I(tm, "CPU: submit thread", "our main thread's work per frame (the frame cannot be faster than this)",
+            () => !seen() ? "-" : Ms(tail.TSubmitMs), () => Budget(tail.TSubmitMs));
+        I(tm, "CPU: preparing the frame", "what the frame waits for on the CPU before it can go to the card",
+            () => !seen() ? "-" : Ms(tail.TPrep), () => Budget(tail.TPrep));
+        I(tm, "Command translation", "Xbox draw calls turned into PC calls, all threads together (spread over the cores)",
+            () => !seen() ? "-" : $"{tail.TThinCalls.ToString("N0", Inv)} · {Ms(tail.TThinMs)}", () => !seen() ? 0 : tail.TThinMs > 150 ? 3 : 2);
+        I(tm, "Texture slot copy", "the game rewrites its texture address book every frame; we copy the new records",
+            () => !seen() ? "-" : $"{Ms(tail.TSyncMs)} · {tail.TSyncNew.ToString("N0", Inv)} · {F("making {0}", Ms(tail.TSyncMaking))}", () => Budget(tail.TSyncMs));
+        I(tm, "Heap buffers", "the game's shared buffers sent to the card", () => !seen() ? "-" : Ms(tail.THeapBuf), () => Budget(tail.THeapBuf));
+        I(tm, "Copies", "data copied from the game's memory to the card",
+            () => !seen() ? "-" : $"{Ms(tail.TCopies)} · {tail.TCopiesMb.ToString("0.0", Inv)} MB", () => Budget(tail.TCopies));
+        I(tm, "Texture refresh", "changed textures read, decoded and sent (all threads)", () => !seen() ? "-" : Ms(tail.TTexMs), () => Budget(tail.TTexMs));
+        I(tm, "Copy back from card", "results the game reads back from the graphics card",
+            () => !seen() ? "-" : $"{Ms(tail.TCopyBack)} · {F("thread {0}", Ms(tail.TRelayMs))}", () => Budget(tail.TCopyBack));
+        I(tm, "Memory guards", "times the game touched watched memory, and the wait for it",
+            () => !seen() ? "-" : $"{tail.TGuardFaults.ToString("0", Inv)} · {Ms(tail.TGuardMs)}", () => Budget(tail.TGuardMs * 4));
+        I(tm, "Shader writes checked", "card results compared on the CPU every frame",
+            () => !seen() ? "-" : $"{tail.TShadowMb.ToString("0.0", Inv)} MB · {tail.TShadowRanges.ToString("0", Inv)}");
+        I(tm, "Game waited at present", "the game's own threads standing still until we finish the frame",
+            () => !seen() ? "-" : Ms(tail.TTitleWait), () => Budget(tail.TTitleWait));
+        I(tm, "Frame times (median / 95% / worst)", "spread between frames; a big worst = hitches",
+            () => tail.TPresMed <= 0 ? "-" : $"{tail.TPresMed.ToString("0", Inv)} / {tail.TPres95.ToString("0", Inv)} / {tail.TPresMax.ToString("0", Inv)} ms",
+            () => tail.TPresMed <= 0 ? 0 : tail.TPresMax > 250 ? 3 : tail.TPresMax > 100 ? 2 : 1);
         L(o, "fg", "Frame generation", "Extra in-between frames (on the iGPU or the graphics card, as set in the launcher). 1 = off. Works only if frame gen is on in the launcher", 1f, 2f, 3f);
         Def("1");
         // v0.3.1 (12-05): under this real fps frame gen shows real frames only (in-between frames break up at 9-10 fps).
@@ -357,18 +511,24 @@ class Menu : Form
         A(o, "Balanced preset", "RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
         // 12-05 (v0.3.2, user): every WORLD row to its lowest step at once (far city, trees/props, vehicles, lights, test rows).
         A(o, "Ultra potato mode", "every WORLD setting at its lowest", () => { foreach (var x in all.Where(x => x.Mul != null)) x.At = 0; Apply(); });
-        foreach (var n in new[] { 1, 2, 3 })
+        // 12-07 (user): one save slot is enough now that settings codes exist (slots 2 and 3 removed; their
+        // files stay on disk untouched).
+        foreach (var n in new[] { 1 })
         {
             ADyn(o, $"save_{n}", () => F("Save {0}", n), "stores the current set", () => { SaveFile(Slot(n)); Say(F("saved: {0}", n)); });
             ADyn(o, $"load_{n}", () => F("Load {0}", n), "loads the stored set", () => LoadSlot(n));
         }
+        // 12-07 (user): players posted 10+ screenshots of the menu to share their settings. One line of text
+        // instead: copy it, paste it in Discord; the other player copies it and pastes it here.
+        A(o, "Copy settings code", "copies every setting as one line of text, to share in Discord", CopyCode);
+        A(o, "Paste settings code", "loads a settings code copied from Discord", PasteCode);
         pages = all.Select(x => x.Page).Distinct().ToArray();
         if (preview) return;
 
         try
         {
             if (File.Exists(Auto)) LoadFile(Auto);
-            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); done.Add(FgFollowLauncher); done.Add(ScreenProbeRaysOn); done.Add(RiskyOff); } // new state: the defaults hold these already
+            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); done.Add(FgFollowLauncher); done.Add(ScreenProbeRaysOn); done.Add(RiskyOff); done.Add(PipeWait50); done.Add(BvhSkinRemoved); } // new state: the defaults hold these already
             if (migrated) Apply(); // rewrite skip.txt + modmenu.json once with the one-time change
         }
         catch (Exception e) { Say(e.Message); }
@@ -395,7 +555,53 @@ class Menu : Form
         Find();
         if (tail.Path == null && ticks % 40 == 1) tail.Path = NewestLog();
         if (ticks % 4 == 0) tail.Poll();
+        if (ticks % 2 == 0) PollPipePrep();
         if (ticks % 120 == 1) CountCache();
+    }
+
+    string FormatPipePrep()
+    {
+        if (!prepSeen || prepTotal <= 0) return "-";
+        string count = $"{Math.Min(prepMade, prepTotal).ToString("N0", Inv)} / {prepTotal.ToString("N0", Inv)}";
+        if (prepCapped) return $"{count} (DxCache cap {prepDxCacheMb} MB)";
+        if (prepState == "done" || prepPending <= 0) return $"{count} (Done)";
+        if (prepState == "waiting") return prepEtaS >= 0 ? $"{count} (Waiting, ~{prepEtaS}s)" : $"{count} (Waiting)";
+        if (!prepBg) return $"{count} (Paused)";
+        return prepEtaS >= 0 ? $"{count} (BG, ~{prepEtaS}s)" : $"{count} (BG)";
+    }
+
+    void PollPipePrep()
+    {
+        try
+        {
+            if (!File.Exists(PipePrepFile)) { prepSeen = false; return; }
+            string text = File.ReadAllText(PipePrepFile);
+            string st = "";
+            long made = 0, total = 0, pend = 0, eta = -1, dx = 0;
+            bool bg = true, cap = false;
+            foreach (var raw in text.Split('\n'))
+            {
+                var line = raw.Trim();
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = line[..eq], v = line[(eq + 1)..];
+                switch (k)
+                {
+                    case "state": st = v; break;
+                    case "made": long.TryParse(v, NumberStyles.Integer, Inv, out made); break;
+                    case "total": long.TryParse(v, NumberStyles.Integer, Inv, out total); break;
+                    case "pending": long.TryParse(v, NumberStyles.Integer, Inv, out pend); break;
+                    case "eta_s": long.TryParse(v, NumberStyles.Integer, Inv, out eta); break;
+                    case "bg": bg = v != "0"; break;
+                    case "dxcache_mb": long.TryParse(v, NumberStyles.Integer, Inv, out dx); break;
+                    case "capped": cap = v != "0"; break;
+                }
+            }
+            prepState = st; prepMade = made; prepTotal = total; prepPending = pend;
+            prepEtaS = eta; prepBg = bg; prepDxCacheMb = dx; prepCapped = cap;
+            prepSeen = true;
+        }
+        catch { }
     }
 
     // --log verilmediyse: son 15 dakikada yazilmis en yeni victory_simo_*\run.log
@@ -825,13 +1031,27 @@ class Menu : Form
                 if (File.Exists(f)) t.Append(x.Rate == 1 ? "%0\n" : "%" + x.Rate + "\n").Append(File.ReadAllText(f)).Append('\n'); else Say(F("missing: {0}", f));
             }
             foreach (var x in all.Where(x => x.Live != null && x.At >= 0)) t.Append('@').Append(x.Live).Append('=').Append(x.Steps[x.At].ToString(Inv)).Append('\n');
-            if (run != null) { Directory.CreateDirectory(Path.GetDirectoryName(SkipFile)); File.WriteAllText(SkipFile, t.ToString()); }
+            if (prepFinishToken > 0) t.Append("@pipeprep_finish=").Append(prepFinishToken.ToString(Inv)).Append('\n');
+            if (run != null || File.Exists(SkipFile)) { Directory.CreateDirectory(Path.GetDirectoryName(SkipFile)); File.WriteAllText(SkipFile, t.ToString()); }
             foreach (var x in all.Where(x => x.Rva != 0 && x.At >= 0 && modBase != 0))
             {
                 if (!WriteF(x.Rva, x.Steps[x.At])) Say(F("write failed: {0}", ItemName(x)));
                 // Kalite yamasi takiliysa (baslaticinin varsayilani) onun sabiti de: oyun geri yazinca da bizim deger kalsin.
                 if (x.Imm != 0 && codeOk && Read(x.ImmAt, x.ImmHead.Length / 2) is { } head && Convert.ToHexString(head) == x.ImmHead)
                     WriteCode(x.Imm, BitConverter.GetBytes(x.Steps[x.At]));
+            }
+            foreach (var x in all.Where(x => x.QTab != null && x.At >= 0 && modBase != 0))
+            {
+                int q = (int)x.Steps[x.At];
+                bool ok = true;
+                foreach (var (rva, vals, isByte) in x.QTab)
+                    ok &= isByte ? WriteAbs(modBase + rva, new[] { (byte)vals[q] }) : WriteF(rva, vals[q]);
+                // The settings function reads the level at these sites; the launcher turned them into
+                // "xor ecx, ecx" (low). "mov ecx, level" keeps the menu's level when the game applies settings again.
+                foreach (long site in x.QSites)
+                    if (codeOk && Read(site, 2) is { } b && (b[0] == 0xB9 || (b[0] == 0x31 && b[1] == 0xC9)))
+                        ok &= WriteCode(site, new byte[] { 0xB9, (byte)q, 0, 0, 0, 0x90 });
+                if (!ok) Say(F("write failed: {0}", ItemName(x)));
             }
             foreach (var x in all.Where(x => x.GameStep && modBase != 0))
                 if (!SetGameStep(x.At >= 0 ? (int)x.Steps[x.At] : DefaultGameStepMs)) Say(F("write failed: {0}", ItemName(x)));
@@ -934,6 +1154,74 @@ class Menu : Form
             fg.At = -1;
             migrated = true;
         }
+        // SMOOTH1: move non-lasting pipeline wait default from 500 ms to 50 ms once.
+        if (done.Add(PipeWait50) && all.FirstOrDefault(x => x.Live == "nonlasting_wait") is { } pw)
+        {
+            pw.At = 0; // 50 ms
+            migrated = true;
+        }
+        // v0.3.3 (12-08): bvhskin skipped raster ped blendshape skinning and VB/IB unpack
+        // (CSComputeSkinningPedBlendShapes*, CSUnpackVB/IB), making characters headless.
+        // Group removed; drop from saved state and rewrite skip.txt once. Also turn cullprev
+        // and hzb back on once if saved off (both off breaks pre-skinned meshlet culling).
+        if (done.Add(BvhSkinRemoved))
+        {
+            s.Skip.Remove("bvhskin");
+            s.Rate.Remove("bvhskin");
+            if (all.FirstOrDefault(x => x.IsGroup && x.Key == "cullprev") is { Off: true } cp)
+                cp.Off = false;
+            if (all.FirstOrDefault(x => x.IsGroup && x.Key == "hzb") is { Off: true } hzb2)
+                hzb2.Off = false;
+            migrated = true;
+        }
+    }
+
+    // Settings code: "OW1:" + base64 of the deflated JSON of the same set Save/Load keep (skips, rates, values;
+    // no language, no one-time changes). Keys, not positions, so a code from another version still loads what
+    // both versions know.
+    const string CodePrefix = "OW1:";
+
+    void CopyCode()
+    {
+        // Rate alone carries each group (Off = Rate 1), so Skip stays empty to keep the code short.
+        var s = new Saved { Done = null };
+        foreach (var x in all)
+            if (x.IsGroup) s.Rate[x.Key] = x.Rate;
+            else if (x.Steps != null) s.Val[x.Key] = x.At; // -1 (default) too, so the receiver gets the default back
+        var json = JsonSerializer.SerializeToUtf8Bytes(s, new JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
+        using var packed = new MemoryStream();
+        using (var z = new System.IO.Compression.DeflateStream(packed, System.IO.Compression.CompressionLevel.SmallestSize)) z.Write(json);
+        try
+        {
+            Clipboard.SetText(CodePrefix + Convert.ToBase64String(packed.ToArray()));
+            Say(T("settings code copied, paste it in Discord"));
+        }
+        catch (Exception e) { Say(e.Message); }
+    }
+
+    void PasteCode()
+    {
+        string text;
+        try { text = Clipboard.ContainsText() ? Clipboard.GetText() : ""; }
+        catch (Exception e) { Say(e.Message); return; }
+        // The code may sit inside a longer Discord message: take the base64 run after the prefix.
+        var m = Regex.Match(text ?? "", @"OW1:([A-Za-z0-9+/=]+)");
+        if (!m.Success) { Say(T("no settings code in the clipboard")); return; }
+        Saved s;
+        try
+        {
+            using var z = new System.IO.Compression.DeflateStream(new MemoryStream(Convert.FromBase64String(m.Groups[1].Value)), System.IO.Compression.CompressionMode.Decompress);
+            using var json = new MemoryStream();
+            z.CopyTo(json);
+            s = JsonSerializer.Deserialize<Saved>(json.ToArray());
+        }
+        catch { Say(T("this settings code is broken, copy it again")); return; }
+        if (s == null) { Say(T("this settings code is broken, copy it again")); return; }
+        foreach (var x in all)
+            if (x.IsGroup) { if (s.Rate.TryGetValue(x.Key, out var rt)) x.Rate = rt; else if (s.Skip.TryGetValue(x.Key, out var b)) x.Off = b; }
+            else if (x.Steps != null && s.Val.TryGetValue(x.Key, out var n)) x.At = Math.Clamp(n, -1, x.Steps.Length - 1);
+        Apply();
+        Say(T("settings code loaded"));
     }
 
     void LoadSlot(int n)

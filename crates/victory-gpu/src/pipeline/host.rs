@@ -391,6 +391,11 @@ pub(crate) struct EmulatedMeshPipeline {
     pub(crate) group_stride_bytes: u32,
     /// The groups also write index lists, drawn indexed (`VICTORY_EMU_INDEXED`).
     pub(crate) indexed: bool,
+    /// Diagnostics census metadata (threads, wave32-on-64, vertex/prim dwords, has_ps).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) census: Option<victory_shader::emit::MeshCensusInfo>,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) has_ps: bool,
 }
 
 impl EmulatedMeshPipeline {
@@ -435,6 +440,10 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// Optional hand-written HLSL replacement PSO built against the exact same
+    /// root signature (`crate::shader_replace`, live-togglable via
+    /// `@shader_replace=1` / `VICTORY_SHADER_REPLACE` / `VICTORY_AB`).
+    pub(crate) replaced_pso: Option<ID3D12PipelineState>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -453,6 +462,21 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+}
+
+impl HostPipeline {
+    /// The active pipeline state right now: the validated hand-written
+    /// replacement PSO when `shader_replace::on()` is true and one exists,
+    /// else the translated PSO.
+    #[inline(always)]
+    pub(crate) fn active_pso(&self) -> &ID3D12PipelineState {
+        if let Some(ref rep) = self.replaced_pso
+            && crate::shader_replace::on()
+        {
+            return rep;
+        }
+        &self.pso
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -623,6 +647,22 @@ fn format_state(g: &GraphicsState, depth_bounds: bool) -> String {
     )
 }
 
+/// Whether point-mip bilinear static samplers (`D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT`,
+/// `0x14`) are upgraded to trilinear (`0x15`) to eliminate 3D color-grading LUT banding
+/// (live `@lut_sampler_fix=0|1`, startup default `VICTORY_LUT_SAMPLER_FIX=1`, default OFF).
+/// CREDITS: DanShag/deVIant commit 52d90c3 (GPL-3).
+fn lut_sampler_fix_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::LutSamplerFix, "VICTORY_LUT_SAMPLER_FIX")
+}
+
+fn host_static_sampler_filter(filter: u32, upgrade_point_mip_bilinear: bool) -> u32 {
+    if upgrade_point_mip_bilinear && filter == 0x14 {
+        0x15
+    } else {
+        filter
+    }
+}
+
 fn add_stage_bindings(
     shader: &Arc<Shader>,
     visibility: D3D12_SHADER_VISIBILITY,
@@ -710,9 +750,14 @@ fn add_stage_bindings(
             });
         }
     }
+    let lut_sampler_fix = lut_sampler_fix_on();
     for (n, s) in t.static_samplers.iter().enumerate() {
+        let filter = host_static_sampler_filter(
+            s.filter_for_host(aniso_point_mip_supported),
+            lut_sampler_fix,
+        );
         samplers.push(D3D12_STATIC_SAMPLER_DESC {
-            Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+            Filter: D3D12_FILTER(filter as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
@@ -1055,13 +1100,58 @@ impl HostPipeline {
             }
             crate::host::name(&cs_pso, || format!("{shaders:?} (emu ms cs)"));
             crate::host::name(&pso, || format!("{shaders:?} (emu ms gfx)"));
+            let replaced_pso = find("pixel").and_then(|ps| {
+                let rep_ps = crate::shader_replace::lookup(&ps.hash, "pixel", &ps.translated()?.host)?;
+                let mut rep_desc = gfx_desc;
+                rep_desc.PS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: rep_ps.as_ptr().cast(),
+                    BytecodeLength: rep_ps.len(),
+                };
+                let rep_name = super::library::name(
+                    "emulated-mesh-gfx",
+                    &root_blob,
+                    &[&code_bytes(&vs_code), rep_ps],
+                    &lib_state,
+                );
+                let made = if depth_bounds {
+                    graphics_depth_bounds_pipeline(&host.device, &root, &rep_desc, g.depth1(), &rep_name)
+                } else {
+                    super::library::pipeline(
+                        &rep_name,
+                        |library, name| unsafe { library.LoadGraphicsPipeline(name, &rep_desc) },
+                        || unsafe { host.device.CreateGraphicsPipelineState(&rep_desc) },
+                    )
+                };
+                match made {
+                    Ok(rpso) => {
+                        crate::host::name(&rpso, || format!("{shaders:?} (emu ms gfx replaced)"));
+                        Some(rpso)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "replacement emulated-mesh graphics pipeline refused; translation kept");
+                        host.log_messages();
+                        None
+                    }
+                }
+            });
+            #[cfg(feature = "diagnostics")]
+            let has_ps = gfx_stages.iter().any(|s| s.shader.stage == "pixel");
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                replaced_pso,
                 root,
                 stages: gfx_stages,
                 mesh_emu: Some(EmulatedMeshPipeline {
+                    #[cfg(feature = "diagnostics")]
+                    census: victory_shader::emit::mesh_census_info(
+                        ms.container(),
+                        emu.group_stride_bytes,
+                        emu.indexed,
+                    ),
+                    #[cfg(feature = "diagnostics")]
+                    has_ps,
                     cs_stage,
                     cs_pso,
                     cs_root,
@@ -1164,10 +1254,41 @@ impl HostPipeline {
                 }
             }
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let replaced_pso = compute.and_then(|cs| {
+                let rep_cs =
+                    crate::shader_replace::lookup(&cs.hash, "compute", &cs.translated()?.host)?;
+                let rep_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: rep_cs.as_ptr().cast(),
+                        BytecodeLength: rep_cs.len(),
+                    },
+                    ..Default::default()
+                };
+                let rep_name = super::library::name("compute", &root_blob, &[rep_cs], "");
+                match super::library::pipeline(
+                    &rep_name,
+                    |library, name| unsafe { library.LoadComputePipeline(name, &rep_desc) },
+                    || unsafe { host.device.CreateComputePipelineState(&rep_desc) },
+                ) {
+                    Ok(rpso) => {
+                        crate::host::name(&rpso, || format!("{shaders:?} (replaced)"));
+                        tracing::info!(?shaders, "host compute replacement pipeline ready");
+                        Some(rpso)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host compute replacement pipeline refused; translation kept");
+                        host.log_messages();
+                        None
+                    }
+                }
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
+                replaced_pso,
                 root,
                 stages: bound,
                 mesh_emu: None,
@@ -1222,10 +1343,63 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let rep_ms = stages
+                .first()
+                .and_then(|(s, _)| crate::shader_replace::lookup(&s.hash, s.stage, &s.translated()?.host));
+            let rep_ps = stages
+                .get(1)
+                .and_then(|(s, _)| crate::shader_replace::lookup(&s.hash, s.stage, &s.translated()?.host));
+            let replaced_pso = if rep_ms.is_some() || rep_ps.is_some() {
+                let ms_bc = rep_ms.map_or_else(
+                    || code(0),
+                    |b| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: b.as_ptr().cast(),
+                        BytecodeLength: b.len(),
+                    },
+                );
+                let ps_bc = rep_ps.map_or_else(
+                    || code(1),
+                    |b| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: b.as_ptr().cast(),
+                        BytecodeLength: b.len(),
+                    },
+                );
+                let rep_name = super::library::name(
+                    "mesh triangles",
+                    &root_blob,
+                    &[&code_bytes(&ms_bc), &code_bytes(&ps_bc)],
+                    &state,
+                );
+                match mesh_pipeline(
+                    &host.device,
+                    &root,
+                    ms_bc,
+                    ps_bc,
+                    g,
+                    blend,
+                    rasterizer,
+                    depth_bounds,
+                    &rep_name,
+                ) {
+                    Ok(rpso) => {
+                        crate::host::name(&rpso, || format!("{shaders:?} (replaced)"));
+                        tracing::info!(?shaders, "host mesh replacement pipeline ready");
+                        Some(rpso)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host mesh replacement pipeline refused; translation kept");
+                        host.log_messages();
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                replaced_pso,
                 root,
                 stages: bound,
                 mesh_emu: None,
@@ -1358,6 +1532,55 @@ impl HostPipeline {
         };
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        let rep_vs = stages
+            .first()
+            .and_then(|(s, _)| crate::shader_replace::lookup(&s.hash, s.stage, &s.translated()?.host));
+        let rep_ps = stages
+            .get(1)
+            .and_then(|(s, _)| crate::shader_replace::lookup(&s.hash, s.stage, &s.translated()?.host));
+        let replaced_pso = if rep_vs.is_some() || rep_ps.is_some() {
+            let mut rep_desc = desc;
+            if let Some(b) = rep_vs {
+                rep_desc.VS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
+                };
+            }
+            if let Some(b) = rep_ps {
+                rep_desc.PS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
+                };
+            }
+            let rep_name = match rect_gs.as_ref() {
+                Some(gs) => super::library::name(
+                    "graphics rectangles",
+                    &root_blob,
+                    &[&code_bytes(&rep_desc.VS), &code_bytes(&rep_desc.PS), &gs[..]],
+                    &state,
+                ),
+                None => super::library::name(
+                    "graphics",
+                    &root_blob,
+                    &[&code_bytes(&rep_desc.VS), &code_bytes(&rep_desc.PS)],
+                    &state,
+                ),
+            };
+            match make(&rep_desc, &rep_name) {
+                Ok(rpso) => {
+                    crate::host::name(&rpso, || format!("{shaders:?} (replaced)"));
+                    tracing::info!(?shaders, "host graphics replacement pipeline ready");
+                    Some(rpso)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host graphics replacement pipeline refused; translation kept");
+                    host.log_messages();
+                    None
+                }
+            }
+        } else {
+            None
+        };
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -1372,6 +1595,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             pso,
+            replaced_pso,
             root,
             stages: bound,
             mesh_emu: None,
@@ -2305,5 +2529,15 @@ mod tests {
         assert!(clean2.RenderTarget[0].BlendEnable.as_bool());
         assert!(clean2.RenderTarget[1].BlendEnable.as_bool());
         assert!(!clean2.RenderTarget[2].BlendEnable.as_bool());
+    }
+
+    #[test]
+    fn host_static_sampler_filter_upgrades_point_mip_bilinear() {
+        assert_eq!(host_static_sampler_filter(0x14, true), 0x15);
+        assert_eq!(host_static_sampler_filter(0x14, false), 0x14);
+        for other in [0x00, 0x15, 0x54, 0x55, 0x94, 0x114, 0x194] {
+            assert_eq!(host_static_sampler_filter(other, true), other);
+            assert_eq!(host_static_sampler_filter(other, false), other);
+        }
     }
 }

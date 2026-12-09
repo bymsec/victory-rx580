@@ -430,10 +430,65 @@ fn place_again() {
     );
 }
 
+/// The priority of the threads a frame waits for (`VICTORY_CRIT_PRIORITY`,
+/// default 2 = `THREAD_PRIORITY_HIGHEST`; 0: off, the old priorities).
+///
+/// 12-07 (RX 580 + i5-9600K, 6 cores, no SMT): the title runs seven threads
+/// at time critical and dozens at normal; our list/submit/heap-sync/records/
+/// views threads at normal waited 55-80 ms a frame just for a free core.
+/// Raised from outside to highest: that wait 55 -> 13 ms, preparing
+/// 48.5 -> 36 ms, the submit thread's work 59 -> 45.5 ms, nothing heard or
+/// seen go wrong (the title's time-critical threads still come first).
+///
+/// 12-08: back to default OFF (0). Together with the raised helpers
+/// ([`helpers_raised`]) it starved the title's own normal threads: all leaves
+/// and clothing patterns vanished for ~0.5 s every few seconds and trees swayed
+/// in jerks (source bisect of the 12-07 changes, RX 580 + i5-9600K 6c/6t: with
+/// both off the vanish is gone). `VICTORY_CRIT_PRIORITY=2` turns it back on.
+fn critical_priority() -> i32 {
+    static P: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VICTORY_CRIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0).clamp(0, 2)
+    })
+}
+
+/// Whether the calling thread is one the frame waits for (by its name).
+fn critical_thread() -> bool {
+    std::thread::current().name().is_some_and(|n| {
+        n.starts_with("victory-submit")
+            || n.starts_with("victory-heap-sync")
+            || n.starts_with("victory-records")
+            || n.starts_with("victory-views")
+            || n.starts_with("victory-list")
+    })
+}
+
+/// Raises the calling thread to [`critical_priority`] when it is a
+/// [`critical_thread`]; `base` is the priority it would have otherwise.
+fn critical_or(base: i32) -> i32 {
+    let p = critical_priority();
+    if p > base && critical_thread() { p } else { base }
+}
+
+fn raise_if_critical() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    // SAFETY: the current thread's own priority.
+    unsafe {
+        let now = GetThreadPriority(GetCurrentThread());
+        let want = critical_or(now);
+        if want != now {
+            SetThreadPriority(GetCurrentThread(), want);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!(priority = want, "threads the frame waits for run above the title's normal threads (VICTORY_CRIT_PRIORITY=0: off)"));
+        }
+    }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
     };
+    raise_if_critical();
     // Always register `victory-list` and `victory-submit` so live `@place_apart` /
     // `@place_lane` can place them even on homogeneous CPUs or stage < 3.
     let register_for_place = what == "victory-list" || what == "victory-submit";
@@ -482,7 +537,16 @@ fn ask(what: &str, from: u32) {
 
 /// Whether submit-lane helper threads (`victory-wide`, `land` pools,
 /// `victory-heap-sync`, `victory-aside`) run at `THREAD_PRIORITY_ABOVE_NORMAL`
-/// (`VICTORY_HELPER_PRIORITY=1` or live `@helper_priority=1`; default OFF).
+/// (`VICTORY_HELPER_PRIORITY=0` or live `@helper_priority=0`: normal).
+///
+/// Default ON since 12-07 (run 025946, live A/B with `VICTORY_CRIT_PRIORITY=2`
+/// on): with the list threads at highest these no longer push them aside
+/// (the 12-02 meshEmu +12 ms), and lists stopped waiting for the aside heap
+/// pass at a busy CPU: closeWait 40.7 -> 22.5 ms, submit thread 37 -> 29 ms,
+/// preparing 31 -> 26 ms, command translation 143 -> 125 ms.
+///
+/// 12-08: back to default OFF (as before 12-07), see [`critical_priority`]:
+/// the raised threads starved the title's own threads (vegetation vanish).
 fn helpers_raised() -> bool {
     crate::live_off!(crate::switch::LiveFlag::HelperPriority, "VICTORY_HELPER_PRIORITY")
 }
@@ -508,7 +572,7 @@ impl Priority {
         if self.applied == Some(on) {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        let priority = critical_or(if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL });
         // SAFETY: current thread handle.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
         self.applied = Some(on);
@@ -605,14 +669,20 @@ impl CpuProfile {
 }
 
 /// Returns the active [`CpuProfile`] when `VICTORY_CPU_PROFILE=1` is set, or
-/// `None` (stock defaults unchanged) when unset/0.
+/// automatically on `<= 4` logical-CPU machines (e.g. 4c/4t i5-4570) unless
+/// `VICTORY_CPU_PROFILE=0` disables it. Leaves 6+ thread stock defaults unchanged.
 pub fn cpu_profile() -> Option<CpuProfile> {
     static PROFILE: std::sync::OnceLock<Option<CpuProfile>> = std::sync::OnceLock::new();
     *PROFILE.get_or_init(|| {
-        if !std::env::var_os("VICTORY_CPU_PROFILE").is_some_and(|v| v == "1") {
+        let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
+        let on = match std::env::var("VICTORY_CPU_PROFILE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => cpus <= 4,
+        };
+        if !on {
             return None;
         }
-        let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
         let p = CpuProfile::for_cpus(cpus);
         tracing::info!(
             cpus = p.cpus,
@@ -624,7 +694,7 @@ pub fn cpu_profile() -> Option<CpuProfile> {
             view_records = p.view_records,
             view_make = p.view_make,
             dstorage = p.dstorage,
-            "CPU-count thread profile active (VICTORY_CPU_PROFILE=1)"
+            "CPU-count thread profile active (VICTORY_CPU_PROFILE)"
         );
         Some(p)
     })

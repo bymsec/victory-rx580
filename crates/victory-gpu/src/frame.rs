@@ -225,7 +225,8 @@ pub(crate) extern "system" fn wait(
 }
 
 /// A frame limit set while the title runs: the line `@fpscap=<fps>` of the
-/// file `VICTORY_SKIP_FILE` names (10 to 120; 0 or none: no limit of ours,
+/// file `VICTORY_SKIP_FILE` names (10 to 240 since 12-07 for the menu's 60 /
+/// 90 / 144 steps; 0 or none: no limit of ours,
 /// the title's own interval as before). Frames then begin no closer together
 /// than one over that rate, so a card that swings between 25 and 40 shows an
 /// even 30.
@@ -241,7 +242,7 @@ pub(crate) mod cap {
     pub(crate) fn parse(text: &str) -> u32 {
         text.lines()
             .find_map(|l| l.trim().strip_prefix("@fpscap=")?.trim().parse::<f32>().ok())
-            .filter(|f| f.is_finite() && (10.0..=120.0).contains(f))
+            .filter(|f| f.is_finite() && (10.0..=240.0).contains(f))
             .map_or(0, |f| f.round() as u32)
     }
 
@@ -268,6 +269,75 @@ pub(crate) mod cap {
             }
         }
         *last = Some(Instant::now());
+    }
+}
+
+/// Optional monotonic simulation frame-time clamp (`VICTORY_MAX_FRAME_DT_MS`,
+/// live `@max_frame_dt=<ms>` in the skip file; `0` / unset: off).
+///
+/// Default OFF so frame rates below 30 fps never slow game time unless opted
+/// in (e.g. `@max_frame_dt=33` to stop boat buoyancy springs from exploding at
+/// very low fps).
+pub(crate) mod dt_clamp {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// NaN bits = no live override (use env default); `0.0` = explicitly off;
+    /// `5.0..=200.0` = active cap in milliseconds.
+    static LIVE_MS: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
+
+    fn parse_val(raw: &str) -> Option<f32> {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+            return Some(0.0);
+        }
+        let v = s.parse::<f32>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        if v <= 0.0 {
+            Some(0.0)
+        } else if (5.0..=200.0).contains(&v) {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    /// Parses `@max_frame_dt=<ms|0|off>` from `text`, or `None` when absent.
+    pub(crate) fn parse(text: &str) -> Option<f32> {
+        text.lines().find_map(|l| {
+            let v = l.trim().strip_prefix("@max_frame_dt=")?;
+            parse_val(v)
+        })
+    }
+
+    /// Startup default from `VICTORY_MAX_FRAME_DT_MS` (default OFF = `0.0`).
+    fn env_default() -> f32 {
+        static ENV: OnceLock<f32> = OnceLock::new();
+        *ENV.get_or_init(|| {
+            std::env::var("VICTORY_MAX_FRAME_DT_MS")
+                .ok()
+                .and_then(|v| parse_val(&v))
+                .unwrap_or(0.0)
+        })
+    }
+
+    /// Takes the line `@max_frame_dt=<ms>` of the skip file.
+    pub(crate) fn read_live(text: &str) {
+        let next = parse(text).unwrap_or(f32::NAN);
+        let prev = f32::from_bits(LIVE_MS.swap(next.to_bits(), Ordering::Relaxed));
+        let eff_prev = if prev.is_finite() { prev } else { env_default() };
+        let eff_next = if next.is_finite() { next } else { env_default() };
+        if eff_prev.to_bits() != eff_next.to_bits() {
+            tracing::info!(ms = eff_next, "simulation frame dt clamp (@max_frame_dt; 0: off)");
+        }
+    }
+
+    /// Current effective frame-dt clamp in milliseconds (`0.0` = disabled).
+    pub(crate) fn max_ms() -> f32 {
+        let live = f32::from_bits(LIVE_MS.load(Ordering::Relaxed));
+        if live.is_finite() { live } else { env_default() }
     }
 }
 
@@ -374,6 +444,11 @@ mod tests {
         assert_eq!(parse_ms("1001"), None);
         assert_eq!(parse_ms("NaN"), None);
         assert_eq!(parse_ms("fast"), None);
+        assert_eq!(dt_clamp::parse("@max_frame_dt=33\n"), Some(33.0));
+        assert_eq!(dt_clamp::parse("@max_frame_dt=0\n"), Some(0.0));
+        assert_eq!(dt_clamp::parse("@max_frame_dt=off\n"), Some(0.0));
+        assert_eq!(dt_clamp::parse("@max_frame_dt=2\n"), None);
+        assert_eq!(dt_clamp::parse("other\n"), None);
     }
 
     #[test]

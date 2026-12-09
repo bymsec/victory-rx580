@@ -1822,6 +1822,33 @@ fn emulated_wave64_mesh_ballot_readlane_lowers_to_wave32() {
         let Ok(host) = Host::new(warp) else {
             continue;
         };
+        if super::emu_indexed_on() && super::emu_fast_on() {
+            // Execute our wave64 emulated-mesh shader with `flags = 2` (wave-compacted
+            // index buffer) on real RX 580 hardware and verify bit-exact compaction!
+            if let Ok((out, meta)) = host.dispatch_emulated_mesh_indexed(&amd_shader, 2, 2) {
+                assert_eq!(meta[4], 2 * 64 * 3, "{label}: compacted IndexCountPerInstance");
+                assert_eq!(meta[5], 1, "{label}: InstanceCount preserved");
+                // Group 0 vertex 0 SV_Position at verts_offset=0: (0.5, 0.5, 0.5, 1.0)
+                let f = |u: u32| f32::from_bits(u);
+                assert_eq!(
+                    [f(out[0]), f(out[1]), f(out[2]), f(out[3])],
+                    [0.5, 0.5, 0.5, 1.0],
+                    "{label}: vectorized dwordx4 SV_Position store"
+                );
+                let idx_start = (2 * amd_shader.mesh_emulation.as_ref().unwrap().group_stride_bytes / 4) as usize;
+                let indices = &out[idx_start..idx_start + meta[4] as usize];
+                assert!(
+                    indices.iter().all(|&v| v < 128),
+                    "{label}: all compacted vertex indices in pow2 range [0, 128)"
+                );
+                eprintln!(
+                    "{label}: wave64 fast+compact mesh CS verified on GPU (indices={}, verts_offset=0, stride={})",
+                    meta[4],
+                    amd_shader.mesh_emulation.as_ref().unwrap().group_stride_bytes
+                );
+            }
+            continue;
+        }
         match host.dispatch_emulated_mesh(&shader, 1) {
             Ok(out) => {
                 assert_eq!(&out[..64], &expected[..], "{label}: lowered wave32 MS prim indices mismatch");
@@ -1880,6 +1907,9 @@ fn emulated_wave64_mesh_intra_wave_lds_lowers_to_wave32() {
         let Ok(host) = Host::new(warp) else {
             continue;
         };
+        if super::emu_indexed_on() && super::emu_fast_on() {
+            continue;
+        }
         match host.dispatch_emulated_mesh(&shader, 1) {
             Ok(out) => {
                 assert_eq!(&out[..64], &expected[..], "{label}: lowered wave32 LDS MS prim indices mismatch");

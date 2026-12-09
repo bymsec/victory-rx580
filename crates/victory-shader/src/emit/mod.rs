@@ -122,19 +122,29 @@ pub use bary::{bary_producer_gs, ps_needs_bary_gs};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    barycentrics_supported, emu_indexed_on, emu_vs_cull_on, emulate_mesh, hdr_clamp, host_min_wave, host_settings,
-    mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, pascal_bary_on,
-    set_barycentrics_supported, set_emulate_mesh, set_host_max_wave, set_host_min_wave,
-    set_host_rdna, set_thread_max_wave, table_slot_words,
+    barycentrics_supported, emu_fast_on, emu_indexed_on, emu_pack_on, emu_vs_cull_on, emulate_mesh,
+    hdr_clamp, host_int64, host_min_wave, host_settings,
+    mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, nvidia_guard_all_direct,
+    pascal_bary_on, set_barycentrics_supported, set_emulate_mesh, set_host_int64,
+    set_host_max_wave, set_host_min_wave, set_host_rdna, set_thread_max_wave, table_slot_words,
 };
 pub use rect::rect_list_gs;
+
+/// The DXBC container MD5 digest D3D12 checks over `bytes[20..]`.
+pub fn container_digest(bytes: &[u8]) -> [u8; 16] {
+    if bytes.len() < 20 {
+        return [0; 16];
+    }
+    container::hash(&bytes[20..])
+}
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
     SLOT_WAVE_SCRATCH, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_GROUPS_X, USER_GROUPS_Y,
     USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES,
-    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, WAVE_SCRATCH_BYTES, constants_raw, raw_views,
-    set_raw_views, set_view_heap_limit, view_heap_limit,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, WAVE_SCRATCH_BYTES, constants_raw,
+    nvidia_title_guard, raw_views, set_nvidia_title_limit, set_raw_views, set_view_heap_limit,
+    view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -276,8 +286,9 @@ pub fn emu_vs_cull_affected(container: &[u8]) -> bool {
 }
 
 /// The emulated mesh switches that change mesh shader translations
-/// (`VICTORY_EMU_VS_CULL`, `VICTORY_EMU_INDEXED`), as bytes for their cache
-/// key; `None` when none is on or mesh shaders are not emulated.
+/// (`VICTORY_EMU_VS_CULL`, `VICTORY_EMU_INDEXED`, `VICTORY_EMU_FAST`,
+/// `VICTORY_EMU_PACK`), as bytes for their cache key; `None` when none is on
+/// or mesh shaders are not emulated.
 pub fn mesh_emu_tag() -> Option<&'static [u8]> {
     static TAG: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     if !emulate_mesh() {
@@ -290,6 +301,12 @@ pub fn mesh_emu_tag() -> Option<&'static [u8]> {
         }
         if emu_indexed_on() {
             t.extend_from_slice(b"VICTORY_EMU_INDEXED=1;");
+        }
+        if emu_fast_on() {
+            t.extend_from_slice(b"VICTORY_EMU_FAST=1;");
+        }
+        if emu_pack_on() {
+            t.extend_from_slice(b"VICTORY_EMU_PACK=1;");
         }
         (!t.is_empty()).then_some(t)
     })
@@ -317,6 +334,15 @@ fn is_mesh_container(container: &[u8]) -> bool {
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Whether a guest page directory entry looked up once serves the later
+/// accesses of the same page in the program (xmem port; `VICTORY_PURE_DIRECTORY=0`:
+/// each access looks its entry up again). Part of the translation: the
+/// shader cache keys on it.
+pub fn pure_directory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PURE_DIRECTORY").is_none_or(|v| v != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -418,6 +444,17 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
+    if let Some((first, null)) = shader::nvidia_title_guard() {
+        out.extend_from_slice(b"NV_DIRECT_TITLE_GUARD_V2");
+        out.extend_from_slice(&first.to_le_bytes());
+        out.extend_from_slice(&null.to_le_bytes());
+        if lower::nvidia_guard_all_direct() {
+            out.extend_from_slice(b"NV_GUARD_ALL_DIRECT_V1");
+        }
+    }
+    if !lower::host_int64() {
+        out.extend_from_slice(b"NO_INT64_V1");
+    }
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
@@ -464,6 +501,74 @@ pub struct MeshEmulation {
     /// data in the slot (`capacity * group_stride_bytes`), and `vs_dxil` is
     /// drawn indexed (its vertex index: `group * max_vertices + vertex`).
     pub indexed: bool,
+}
+
+/// Read-only diagnostics census metadata for an emulated mesh shader
+/// (computed on demand from console container bytes; never stored in disk cache).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MeshCensusInfo {
+    pub ms_threads: u32,
+    pub emulate_wave32_on_64: bool,
+    pub vertex_dwords: u32,
+    pub prim_dwords: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub indexed: bool,
+}
+
+/// Extracts exact emulated-mesh census metadata from raw console DXBC bytes
+/// without altering DXIL or shader cache formats.
+pub fn mesh_census_info(
+    container: &[u8],
+    group_stride_bytes: u32,
+    indexed: bool,
+) -> Option<MeshCensusInfo> {
+    let c = Container::parse(container).ok()?;
+    let dxil = c.part(FourCC::DXIL).or_else(|| c.part(FourCC::ACCC))?;
+    let native = crate::native_programs(dxil.data)
+        .ok()?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Ms)?;
+    let crate::native::StageIo::Ms(ms) = &native.io else {
+        return None;
+    };
+    let sig = |part: FourCC| -> Vec<container::SigElement> {
+        c.part(part)
+            .and_then(|p| signature(p.data).ok())
+            .unwrap_or_default()
+    };
+    let outputs = sig(FourCC::OSG1);
+    let mut prims = sig(FourCC::PSG1);
+    prims.retain(|e| !matches!(e.kind, 10 | 30));
+    let vectors = |els: &[container::SigElement]| -> u32 {
+        els.iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0)
+    };
+    let prim_dwords = vectors(&prims) * 4;
+    let vertex_dwords = if indexed && ms.max_vertices > 0 {
+        let verts_offset = if emu_fast_on() { 0 } else { 4 * ms.max_primitives };
+        group_stride_bytes
+            .saturating_sub(verts_offset)
+            / (4 * ms.max_vertices)
+    } else {
+        vectors(&outputs) * 4
+    };
+    let emulate_wave32_on_64 = crate::spill::build(&native)
+        .ok()
+        .and_then(|p| structure::structure(&p).ok().map(|st| lower::mesh_emulates_wave32_on_64(&native, &p, &st)))
+        .unwrap_or(!native.wave64 && lower::host_min_wave() >= 64 && ms.threads <= 32 && ms.lds_bytes > 0);
+    Some(MeshCensusInfo {
+        ms_threads: ms.threads,
+        emulate_wave32_on_64,
+        vertex_dwords,
+        prim_dwords,
+        max_vertices: ms.max_vertices,
+        max_primitives: ms.max_primitives,
+        indexed,
+    })
 }
 
 /// A translated shader and what the host binds for it.

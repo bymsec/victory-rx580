@@ -41,20 +41,26 @@ const BASE_H: u32 = 148;
 /// Screen margin from the top-left corner in physical pixels.
 const PANEL_POS: u32 = 8;
 
-/// Top-centre "shaders loading" banner logical canvas dimensions (1x at <=1600p, 2x at 4K).
-/// The visible yellow-bordered pill shrinks tightly to the single-line text inside this canvas.
-const BANNER_W: u32 = 360;
-const BANNER_H: u32 = 19;
+/// Top-centre in-game "shaders loading" strip, logical canvas (1x at <=1600p, 2x at 4K).
+/// The visible Old Wolf orange pill shrinks tightly to its text inside this canvas.
+const BANNER_W: u32 = 400;
+const BANNER_H: u32 = 20;
+/// Top-centre boot/resumed shader preparation card (Old Wolf orange): title,
+/// progress bar, counts + ETA, skip prompt.
+const PREP_W: u32 = 460;
+const PREP_H: u32 = 80;
 /// Screen margin from the top edge for the loading banner in logical pixels.
 const BANNER_TOP: u32 = 8;
-/// Show banner after pending pipeline count stays > 0 for at least this long.
+/// Show banner after the waited-on pipeline count stays > 0 for at least this long.
 const BANNER_SHOW_DELAY: Duration = Duration::from_secs(1);
-/// Hide banner after pending pipeline count stays 0 for at least this long.
-const BANNER_HIDE_DELAY: Duration = Duration::from_secs(10);
+/// Hide banner after the waited-on pipeline count stays 0 for at least this long.
+const BANNER_HIDE_DELAY: Duration = Duration::from_secs(3);
 /// After the banner hides, re-show only if a later burst exceeds this count.
 const BANNER_RESHOW_THRESHOLD: u64 = 50;
-/// High-contrast dark backdrop for the loading banner.
-const BANNER_BG: [u8; 4] = [12, 14, 18, 226];
+/// High-contrast dark backdrop for the banners.
+const BANNER_BG: [u8; 4] = [14, 12, 10, 232];
+/// Backdrop of the skip prompt pill.
+const PILL_BG: [u8; 4] = [34, 26, 18, 240];
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 128;
@@ -1135,27 +1141,41 @@ fn format_thousands(n: u64) -> String {
     out
 }
 
-/// Paints the compact single-line top-centre "shaders loading" banner onto a
-/// logical `BANNER_W x BANNER_H` canvas with the yellow-bordered box fitted
-/// tightly to the text width (transparent outside the box).
+/// Width in canvas pixels of `s` drawn with glyph pixel size `px`.
+fn text_width(s: &str, px: u32) -> u32 {
+    let n = s.len() as u32;
+    if n == 0 { 0 } else { n * (GLYPH.0 + 1) * px - px }
+}
+
+/// `m:ss` for a number of seconds.
+fn format_eta(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// The in-game top-centre strip shown while draws wait for shaders: the wolf,
+/// then how many shaders the picture is waiting on (`pending`, only those a
+/// draw asked for; background guesses are not counted), in an Old Wolf orange
+/// pill fitted to the text (transparent outside it). At 0 (while it waits to
+/// hide) it says the shaders are ready.
 fn paint_loading_banner(pending: u64) -> Canvas {
     let mut c = Canvas::new(BANNER_W, BANNER_H, [0, 0, 0, 0]);
-    let line = format!(
-        "Shaders loading ({} left) - picture may look broken",
-        format_thousands(pending)
-    );
-    let text_w = |s: &str, px: u32| -> u32 {
-        let n = s.len() as u32;
-        if n == 0 { 0 } else { n * (GLYPH.0 + 1) * px - px }
+    let (line, color) = if pending > 0 {
+        (
+            format!("LOADING {} SHADERS - SOME OBJECTS MAY BE MISSING", format_thousands(pending)),
+            WHITE,
+        )
+    } else {
+        ("SHADERS READY".to_owned(), GREEN)
     };
-    let tw = text_w(&line, 1);
+    let tw = LOGO + 6 + text_width(&line, 1);
     let box_w = (tw + 16).min(BANNER_W);
     let box_x = BANNER_W.saturating_sub(box_w) / 2;
     c.rect(box_x, 0, box_w, BANNER_H, BANNER_BG);
-    c.border(box_x, 0, box_w, BANNER_H, YELLOW);
-    let tx = box_x + box_w.saturating_sub(tw) / 2;
+    c.border(box_x, 0, box_w, BANNER_H, WOLF);
+    let lx = box_x + box_w.saturating_sub(tw) / 2;
+    c.image(lx, (BANNER_H - LOGO) / 2, LOGO, LOGO, LOGO_RGBA);
     let ty = BANNER_H.saturating_sub(GLYPH.1) / 2;
-    c.text(tx, ty, 1, YELLOW, &line);
+    c.text(lx + LOGO + 6, ty, 1, color, &line);
     c
 }
 
@@ -1250,8 +1270,10 @@ impl LoadingBanner {
         if !banner_enabled() || self.failed {
             return;
         }
-        // Single lock-free atomic load of pipelines queued + currently compiling.
-        let count = crate::pipeline::making();
+        // Only the pipelines a draw or dispatch is waiting on: the background
+        // ones (`making()`) can stay queued for an hour on a 6-core CPU with
+        // nothing missing from the picture.
+        let count = crate::pipeline::wanted();
         let now = Instant::now();
         let transition = self.state.update(now, count);
         match transition {
@@ -1312,6 +1334,146 @@ impl LoadingBanner {
     }
 }
 
+/// Paints the top-centre boot/resumed shader preparation card, Old Wolf style,
+/// onto a logical `PREP_W x PREP_H` canvas:
+/// 1. the wolf, `OLD WOLF` in orange and `PREPARING SHADERS` (double size),
+/// 2. an orange progress bar (green when full),
+/// 3. `made / total` on the left, percent and ETA (`m:ss`) on the right,
+/// 4. the skip prompt pill (`ENTER / A` in orange).
+fn paint_prep_banner(snap: &crate::pipeline::prep::PrepSnapshot) -> Canvas {
+    let mut c = Canvas::new(PREP_W, PREP_H, [0, 0, 0, 0]);
+    let made = snap.made.min(snap.total);
+    let pct = if snap.total > 0 { ((made * 100) / snap.total).min(100) } else { 0 };
+    let full = snap.total > 0 && made >= snap.total;
+    const PAD: u32 = 14;
+
+    c.rect(0, 0, PREP_W, PREP_H, BANNER_BG);
+    c.border(0, 0, PREP_W, PREP_H, WOLF);
+    c.rect(0, 0, PREP_W, 2, WOLF);
+
+    // 1. Title.
+    let (name, title) = ("OLD WOLF", "PREPARING SHADERS");
+    let title_w = LOGO + 6 + text_width(name, 2) + 12 + text_width(title, 2);
+    let tx = PREP_W.saturating_sub(title_w) / 2;
+    c.image(tx, 8, LOGO, LOGO, LOGO_RGBA);
+    let nx = tx + LOGO + 6;
+    c.text(nx, 8, 2, WOLF, name);
+    c.text(nx + text_width(name, 2) + 12, 8, 2, WHITE, title);
+
+    // 2. Progress bar.
+    let (bar_x, bar_y, bar_w, bar_h) = (PAD, 29, PREP_W - 2 * PAD, 9);
+    c.rect(bar_x, bar_y, bar_w, bar_h, BAR_BG);
+    if snap.total > 0 {
+        let fill_w = ((made * u64::from(bar_w)) / snap.total) as u32;
+        if fill_w > 0 {
+            c.rect(bar_x, bar_y, fill_w.min(bar_w), bar_h, if full { GREEN } else { WOLF });
+        }
+    }
+
+    // 3. Counts left, percent + ETA right.
+    let row_y = 45;
+    if snap.total > 0 {
+        let counts = format!("{} / {}", format_thousands(made), format_thousands(snap.total));
+        c.text(PAD, row_y, 2, WHITE, &counts);
+        let right = match snap.eta_secs {
+            Some(eta) if !full => format!("{pct}%  ETA {}", format_eta(eta)),
+            _ => format!("{pct}%"),
+        };
+        let rx = PREP_W.saturating_sub(PAD + text_width(&right, 2));
+        c.text(rx, row_y, 2, if full { GREEN } else { WOLF }, &right);
+    } else {
+        c.text(PAD, row_y, 2, MUTED, "LISTING SHADERS...");
+    }
+
+    // 4. Skip prompt.
+    let (key, rest) = ("ENTER / A", "  SKIP AND PLAY - KEEPS LOADING IN THE BACKGROUND");
+    // (`text` leaves one pixel after the key's last letter.)
+    let pill_text_w = text_width(key, 1) + 1 + text_width(rest, 1);
+    let pill_w = (pill_text_w + 16).min(PREP_W - 2 * PAD);
+    let (pill_x, pill_y, pill_h) = (PREP_W.saturating_sub(pill_w) / 2, 63, 13);
+    c.rect(pill_x, pill_y, pill_w, pill_h, PILL_BG);
+    c.border(pill_x, pill_y, pill_w, pill_h, WOLF);
+    let px = pill_x + pill_w.saturating_sub(pill_text_w) / 2;
+    let after = c.text(px, pill_y + 3, 1, WOLF, key);
+    c.text(after, pill_y + 3, 1, MUTED, rest);
+    c
+}
+
+/// Top-centre boot/resumed pipeline preparation banner with skip prompt.
+struct PrepBanner {
+    last_paint: Option<Instant>,
+    last_key: Option<(u64, u64, Option<u64>)>,
+    buffers: Option<Buffers>,
+    failed: bool,
+}
+
+impl PrepBanner {
+    fn new() -> Self {
+        Self {
+            last_paint: None,
+            last_key: None,
+            buffers: None,
+            failed: false,
+        }
+    }
+
+    /// Draws the preparation card when `PrepState::Waiting` is active.
+    /// Returns `true` if the card is currently active (so the secondary loading
+    /// banner stays hidden and does not overlap).
+    fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> bool {
+        if crate::pipeline::prep::state() != crate::pipeline::prep::PrepState::Waiting {
+            return false;
+        }
+        if self.failed {
+            return true;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let snap = crate::pipeline::prep::snapshot();
+        let now = Instant::now();
+        let scale = scale(height);
+        let mut need_paint = false;
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            if let Some(old) = self.buffers.take() {
+                let (ow, oh) = old.dims();
+                let est = u64::from(ow) * u64::from(oh) * 4 * 3;
+                PANEL_FORGOTTEN[0].fetch_add(1, Ordering::Relaxed);
+                PANEL_FORGOTTEN[1].fetch_add(est, Ordering::Relaxed);
+                std::mem::forget(old);
+            }
+            self.buffers = Buffers::new_sized(host, format, scale, PREP_W, PREP_H);
+            self.failed = self.buffers.is_none();
+            need_paint = true;
+        }
+        let Some(buffers) = &mut self.buffers else { return true };
+        let key = (snap.made, snap.total, snap.eta_secs);
+        if !need_paint && self.last_key != Some(key) {
+            let due = self.last_paint.is_none_or(|t| now.saturating_duration_since(t) >= EVERY);
+            if due {
+                need_paint = true;
+            }
+        }
+        if need_paint {
+            let canvas = paint_prep_banner(&snap);
+            buffers.write_canvas(&canvas);
+            self.last_key = Some(key);
+            self.last_paint = Some(now);
+        }
+        let (w, _) = buffers.dims();
+        let x0 = width.saturating_sub(w) / 2;
+        let y0 = BANNER_TOP * scale;
+        buffers.draw_at(host, list, back, (width, height), (x0, y0));
+        true
+    }
+}
+
 /// The panel of a presenter.
 pub(super) struct Panel {
     since: Instant,
@@ -1329,6 +1491,7 @@ pub(super) struct Panel {
     buffers: Option<Buffers>,
     failed: bool,
     banner: LoadingBanner,
+    prep: PrepBanner,
 }
 
 impl Panel {
@@ -1349,6 +1512,7 @@ impl Panel {
             buffers: None,
             failed: false,
             banner: LoadingBanner::new(now),
+            prep: PrepBanner::new(),
         }
     }
 
@@ -1510,7 +1674,9 @@ impl Panel {
             }
             self.cost += began.elapsed();
         }
-        self.banner.draw(host, list, back, (width, height), format);
+        if !self.prep.draw(host, list, back, (width, height), format) {
+            self.banner.draw(host, list, back, (width, height), format);
+        }
     }
 }
 
@@ -1541,25 +1707,33 @@ mod tests {
         assert_eq!(format_thousands(12_345), "12,345");
         assert_eq!(format_thousands(1_234_567), "1,234,567");
 
-        let canvas = paint_loading_banner(1_234);
-        assert_eq!((canvas.w as u32, canvas.h as u32), (BANNER_W, BANNER_H));
+        assert_eq!(format_eta(0), "0:00");
+        assert_eq!(format_eta(75), "1:15");
+        assert_eq!(format_eta(9999), "166:39");
+
         // Compact single-line pill must fit cleanly at 1280x720 with wide margin from top-left HUD (x = 8..288).
-        let line = "Shaders loading (1,234 left) - picture may look broken";
-        let expected_box_w = ((line.len() as u32) * (GLYPH.0 + 1) - 1 + 16).min(BANNER_W);
-        let expected_box_x = BANNER_W.saturating_sub(expected_box_w) / 2;
-        assert!(expected_box_w < BANNER_W, "pill should fit tightly inside canvas");
         let x0_720p = 1280u32.saturating_sub(BANNER_W) / 2;
         assert!(x0_720p > PANEL_POS + BASE_W, "banner x0={x0_720p} overlaps top-left panel");
-        for scale in [1u32, 2] {
-            let w = BANNER_W * scale;
-            let h = BANNER_H * scale;
-            let pitch = (w * 4).next_multiple_of(256) as usize;
-            let packed = canvas.pack_rgba(scale, pitch);
-            assert_eq!(packed.len(), pitch * h as usize);
-            // Outside the fitted box is transparent; box border is yellow.
-            assert_eq!(packed[3], 0, "margin outside fitted pill should be transparent");
-            let bx = (expected_box_x * scale * 4) as usize;
-            assert_eq!(&packed[bx..bx + 4], &YELLOW);
+        for (pending, line) in [
+            (1_234, "LOADING 1,234 SHADERS - SOME OBJECTS MAY BE MISSING"),
+            (0, "SHADERS READY"),
+        ] {
+            let canvas = paint_loading_banner(pending);
+            assert_eq!((canvas.w as u32, canvas.h as u32), (BANNER_W, BANNER_H));
+            let expected_box_w = LOGO + 6 + text_width(line, 1) + 16;
+            assert!(expected_box_w < BANNER_W, "pill should fit tightly inside canvas: {line}");
+            let expected_box_x = BANNER_W.saturating_sub(expected_box_w) / 2;
+            for scale in [1u32, 2] {
+                let w = BANNER_W * scale;
+                let h = BANNER_H * scale;
+                let pitch = (w * 4).next_multiple_of(256) as usize;
+                let packed = canvas.pack_rgba(scale, pitch);
+                assert_eq!(packed.len(), pitch * h as usize);
+                // Outside the fitted box is transparent; box border is Old Wolf orange.
+                assert_eq!(packed[3], 0, "margin outside fitted pill should be transparent");
+                let bx = (expected_box_x * scale * 4) as usize;
+                assert_eq!(&packed[bx..bx + 4], &WOLF);
+            }
         }
     }
 
@@ -1586,17 +1760,17 @@ mod tests {
         );
         assert!(s.visible);
 
-        // Staying at 0 for < 10s keeps it visible.
+        // Staying at 0 for < 3s keeps it visible.
         assert_eq!(s.update(t0 + Duration::from_secs(5), 0), None);
-        assert_eq!(s.update(t0 + Duration::from_secs(14), 0), None);
+        assert_eq!(s.update(t0 + Duration::from_millis(7900), 0), None);
         assert!(s.visible);
-        // A single pipeline resets the 10s hide timer.
-        assert_eq!(s.update(t0 + Duration::from_secs(14) + Duration::from_millis(500), 1), None);
+        // A single pipeline resets the 3s hide timer.
+        assert_eq!(s.update(t0 + Duration::from_secs(8), 1), None);
         assert_eq!(s.update(t0 + Duration::from_secs(15), 0), None);
-        assert_eq!(s.update(t0 + Duration::from_secs(24), 0), None);
+        assert_eq!(s.update(t0 + Duration::from_millis(17900), 0), None);
         assert!(s.visible);
 
-        // Reaching 10s continuously at 0 hides it.
+        // Reaching 3s continuously at 0 hides it.
         assert_eq!(
             s.update(t0 + Duration::from_secs(25), 0),
             Some(BannerTransition::Hidden)
@@ -1608,17 +1782,17 @@ mod tests {
         assert_eq!(s.update(t0 + Duration::from_secs(35), 50), None);
         assert!(!s.visible);
 
-        // A large burst (> 50) re-shows the banner, and it again waits 10s at 0 to hide.
+        // A large burst (> 50) re-shows the banner, and it again waits 3s at 0 to hide.
         assert_eq!(
             s.update(t0 + Duration::from_secs(40), 51),
             Some(BannerTransition::Shown)
         );
         assert!(s.visible);
         assert_eq!(s.update(t0 + Duration::from_secs(41), 0), None);
-        assert_eq!(s.update(t0 + Duration::from_secs(50), 0), None);
+        assert_eq!(s.update(t0 + Duration::from_millis(43900), 0), None);
         assert!(s.visible);
         assert_eq!(
-            s.update(t0 + Duration::from_secs(51), 0),
+            s.update(t0 + Duration::from_secs(44), 0),
             Some(BannerTransition::Hidden)
         );
         assert!(!s.visible);
@@ -1664,6 +1838,71 @@ mod tests {
             assert_eq!(packed.len(), pitch * height as usize);
             assert_eq!(&packed[0..4], &BORDER);
             assert!(packed[3] < 255 && packed[3] > 0, "expected semi-transparent HUD alpha");
+        }
+    }
+
+    #[test]
+    fn prep_banner_paints_cleanly() {
+        let snap = crate::pipeline::prep::PrepSnapshot {
+            state: crate::pipeline::prep::PrepState::Waiting,
+            made: 1_234,
+            total: 5_305,
+            pending: 4_071,
+            listing_done: true,
+            eta_secs: Some(12),
+            bg_enabled: true,
+            dxcache_mb: 748,
+            dxcache_capped: false,
+        };
+        let x0_720p = 1280u32.saturating_sub(PREP_W) / 2;
+        assert!(x0_720p > PANEL_POS + BASE_W, "prep banner x0={x0_720p} overlaps top-left panel");
+        let listing = crate::pipeline::prep::PrepSnapshot { made: 0, total: 0, pending: 0, eta_secs: None, ..snap };
+        let full = crate::pipeline::prep::PrepSnapshot { made: 99_999, total: 99_999, pending: 0, eta_secs: Some(9999), ..snap };
+        for s in [snap, listing, full] {
+            let canvas = paint_prep_banner(&s);
+            assert_eq!((canvas.w as u32, canvas.h as u32), (PREP_W, PREP_H));
+            for scale in [1u32, 2] {
+                let w = PREP_W * scale;
+                let h = PREP_H * scale;
+                let pitch = (w * 4).next_multiple_of(256) as usize;
+                let packed = canvas.pack_rgba(scale, pitch);
+                assert_eq!(packed.len(), pitch * h as usize);
+                assert_eq!(&packed[0..4], &WOLF, "Old Wolf orange frame");
+            }
+        }
+        // The widest count + ETA row still leaves a gap in the middle.
+        let wide = text_width("99,999 / 99,999", 2) + text_width("99%  ETA 166:39", 2) + 2 * 14;
+        assert!(wide + 12 < PREP_W, "count row too wide: {wide}");
+    }
+
+    /// `VICTORY_BANNER_DUMP=<dir> cargo test -p victory-gpu dump_banners -- --ignored`:
+    /// writes the banners as raw RGBA (`<name>_<w>x<h>.rgba`) to look at.
+    #[test]
+    #[ignore]
+    fn dump_banners() {
+        let Some(dir) = std::env::var_os("VICTORY_BANNER_DUMP") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let snap = crate::pipeline::prep::PrepSnapshot {
+            state: crate::pipeline::prep::PrepState::Waiting,
+            made: 3_121,
+            total: 4_858,
+            pending: 1_737,
+            listing_done: true,
+            eta_secs: Some(100),
+            bg_enabled: true,
+            dxcache_mb: 752,
+            dxcache_capped: false,
+        };
+        let full = crate::pipeline::prep::PrepSnapshot { made: 4_858, pending: 0, eta_secs: None, ..snap };
+        let shots = [
+            ("prep", paint_prep_banner(&snap)),
+            ("prep_full", paint_prep_banner(&full)),
+            ("loading", paint_loading_banner(37)),
+            ("ready", paint_loading_banner(0)),
+        ];
+        for (name, c) in shots {
+            let bytes: Vec<u8> = c.rgba.iter().flatten().copied().collect();
+            std::fs::write(dir.join(format!("{name}_{}x{}.rgba", c.w, c.h)), bytes).unwrap();
         }
     }
 

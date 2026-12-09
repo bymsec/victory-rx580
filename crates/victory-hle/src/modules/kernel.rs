@@ -487,10 +487,174 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     } else {
         priority
     };
+    #[cfg(windows)]
+    if thread == (-2isize as *mut c_void) && victory_gpu::denormals_on() {
+        enable_ftz_daz_current_thread();
+    }
     #[cfg(not(windows))]
     let _ = (asked, HIGHEST);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+}
+
+/// Sets x86_64 SSE Flush-To-Zero (FTZ, bit 15 = `0x8000`) and Denormals-Are-Zero
+/// (DAZ, bit 6 = `0x0040`) in MXCSR on the calling thread, matching Xbox Series
+/// console denormal handling (ported from `larp-gtx-edition`, GPL-3, commit
+/// `e97fe39`, `crates/larp-hle/src/modules/placement.rs`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn read_mxcsr() -> u32 {
+    let mut csr: u32 = 0;
+    // SAFETY: reads the calling thread's MXCSR control/status register on x86_64.
+    unsafe {
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+    }
+    csr
+}
+
+#[inline]
+pub fn enable_ftz_daz_current_thread() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const MXCSR_FTZ_DAZ: u32 = 0x8040;
+        let csr = read_mxcsr();
+        if csr & MXCSR_FTZ_DAZ != MXCSR_FTZ_DAZ {
+            let next = csr | MXCSR_FTZ_DAZ;
+            // SAFETY: writes FTZ|DAZ bits into the calling thread's MXCSR on x86_64.
+            unsafe {
+                core::arch::asm!("ldmxcsr [{}]", in(reg) &next, options(nostack, preserves_flags));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct DenormalsTrampolineCtx {
+    start: unsafe extern "system" fn(*mut c_void) -> u32,
+    param: *mut c_void,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn denormals_thread_trampoline(ctx: *mut c_void) -> u32 {
+    // SAFETY: `ctx` was created with `Box::into_raw` in `CreateThread` below.
+    let boxed = unsafe { Box::from_raw(ctx.cast::<DenormalsTrampolineCtx>()) };
+    enable_ftz_daz_current_thread();
+    // SAFETY: invoking the title's own thread start routine and parameter.
+    unsafe { (boxed.start)(boxed.param) }
+}
+
+/// Wraps title thread creation so that when `VICTORY_DENORMALS=1` / `@denormals=1`
+/// is active (default OFF), each spawned title thread enables FTZ|DAZ
+/// (`MXCSR |= 0x8040`) before running title code (ported from `larp-gtx-edition`,
+/// GPL-3, commit `e97fe39`, `crates/larp-hle/src/modules/placement.rs`).
+/// When OFF (default), forwards directly to Windows `CreateThread` with no trampoline.
+pub extern "system" fn CreateThread(
+    thread_attributes: *const c_void,
+    stack_size: usize,
+    start_address: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+    parameter: *mut c_void,
+    creation_flags: u32,
+    thread_id: *mut u32,
+) -> *mut c_void {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::System::Threading::CreateThread as HostCreateThread;
+        if victory_gpu::denormals_on()
+            && let Some(start) = start_address
+        {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!("title threads enabling FTZ|DAZ (MXCSR |= 0x8040, VICTORY_DENORMALS=1)");
+            });
+            let ctx = Box::into_raw(Box::new(DenormalsTrampolineCtx { start, param: parameter }));
+            // SAFETY: forwarding title's `CreateThread` arguments with our trampoline.
+            let handle = unsafe {
+                HostCreateThread(
+                    thread_attributes.cast::<SECURITY_ATTRIBUTES>(),
+                    stack_size,
+                    Some(denormals_thread_trampoline),
+                    ctx.cast(),
+                    creation_flags,
+                    thread_id,
+                )
+            };
+            if handle.is_null() {
+                // SAFETY: thread was never started; reclaim context box to avoid leak.
+                unsafe { drop(Box::from_raw(ctx)) };
+            }
+            return handle;
+        }
+        // SAFETY: direct pass-through to host `CreateThread`.
+        unsafe {
+            HostCreateThread(
+                thread_attributes.cast::<SECURITY_ATTRIBUTES>(),
+                stack_size,
+                start_address,
+                parameter,
+                creation_flags,
+                thread_id,
+            )
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (thread_attributes, stack_size, start_address, parameter, creation_flags, thread_id);
+        std::ptr::null_mut()
+    }
+}
+
+#[inline]
+fn effective_disable_priority_boost(disable: i32, keep_boost: bool) -> i32 {
+    if keep_boost && disable != 0 { 0 } else { disable }
+}
+
+/// Keeps Windows wake-up priority boost enabled when the title tries to disable
+/// it (`disable_priority_boost != 0`) while `VICTORY_PRIORITY_BOOST=1` /
+/// `@priority_boost=1` is active (default OFF; ported from `larp-gtx-edition`,
+/// GPL-3, commit `e97fe39`, `crates/larp-hle/src/modules/placement.rs`).
+pub extern "system" fn SetThreadPriorityBoost(thread: *mut c_void, disable_priority_boost: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        let keep_boost = victory_gpu::priority_boost_on();
+        if keep_boost && disable_priority_boost != 0 {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!("keeping Windows thread priority boost enabled (VICTORY_PRIORITY_BOOST=1)");
+            });
+        }
+        let disable = effective_disable_priority_boost(disable_priority_boost, keep_boost);
+        // SAFETY: forwarding title's thread handle to host `SetThreadPriorityBoost`.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadPriorityBoost(thread, disable) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (thread, disable_priority_boost);
+        1
+    }
+}
+
+/// Process-wide counterpart to [`SetThreadPriorityBoost`] (`VICTORY_PRIORITY_BOOST=1`,
+/// default OFF; ported from `larp-gtx-edition`, GPL-3, commit `e97fe39`).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable_priority_boost: i32) -> i32 {
+    #[cfg(windows)]
+    {
+        mod host {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                pub fn SetProcessPriorityBoost(process: *mut std::ffi::c_void, disable: i32) -> i32;
+            }
+        }
+        let keep_boost = victory_gpu::priority_boost_on();
+        let disable = effective_disable_priority_boost(disable_priority_boost, keep_boost);
+        // SAFETY: forwarding title's process handle to host `SetProcessPriorityBoost`.
+        unsafe { host::SetProcessPriorityBoost(process, disable) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (process, disable_priority_boost);
+        1
+    }
 }
 
 /// `GROUP_AFFINITY`.
@@ -536,6 +700,107 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Monotonic piecewise-linear virtual `QueryPerformanceCounter` clock used
+/// only when `VICTORY_MAX_FRAME_DT_MS` / `@max_frame_dt=<ms>` is active.
+///
+/// Within `0..max_dt` of a frame, virtual time advances 1.0x real time (zero
+/// slowdown at normal frame rates); past `max_dt` in a slow frame, virtual
+/// time advances at 0.05x real time with remainder carry so spin-waits and
+/// timeouts always terminate while boat/water physics never see giant `dt`.
+struct VirtualQpc {
+    inited: bool,
+    last_real: i64,
+    last_virt: i64,
+    last_frame: u64,
+    frame_full_used: i64,
+    excess_rem: i64,
+}
+
+impl VirtualQpc {
+    const fn new() -> Self {
+        Self {
+            inited: false,
+            last_real: 0,
+            last_virt: 0,
+            last_frame: 0,
+            frame_full_used: 0,
+            excess_rem: 0,
+        }
+    }
+
+    fn advance(&mut self, real: i64, freq: i64, frame: u64, max_ms: f32) -> i64 {
+        if !self.inited {
+            self.inited = true;
+            self.last_real = real;
+            self.last_virt = real;
+            self.last_frame = frame;
+            self.frame_full_used = 0;
+            self.excess_rem = 0;
+            return real;
+        }
+        let dr = real.saturating_sub(self.last_real).max(0);
+        self.last_real = real;
+        if frame != self.last_frame {
+            self.last_frame = frame;
+            self.frame_full_used = 0;
+        }
+        // Keep boot/loading (`frame == 0`) and live-disabled (`max_ms <= 0`) at 1:1
+        // so the virtual clock stays strictly continuous with zero jump.
+        if dr == 0 || frame == 0 || max_ms <= 0.0 || freq <= 0 {
+            self.last_virt = self.last_virt.saturating_add(dr);
+            return self.last_virt;
+        }
+        let max_ticks = ((f64::from(max_ms) * 0.001) * (freq as f64)).round().max(1.0) as i64;
+        let rem = max_ticks.saturating_sub(self.frame_full_used).max(0);
+        let full = dr.min(rem);
+        let excess = dr - full;
+        self.frame_full_used = self.frame_full_used.saturating_add(full);
+        let slow = if excess > 0 {
+            let num = self.excess_rem.saturating_add(excess);
+            self.excess_rem = num % 20;
+            num / 20
+        } else {
+            0
+        };
+        self.last_virt = self.last_virt.saturating_add(full).saturating_add(slow);
+        self.last_virt
+    }
+}
+
+static QPC_CLAMP_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static QPC_STATE: std::sync::Mutex<VirtualQpc> = std::sync::Mutex::new(VirtualQpc::new());
+
+/// Overrides `QueryPerformanceCounter` when `@max_frame_dt` /
+/// `VICTORY_MAX_FRAME_DT_MS` is active; passes straight through to the host
+/// with zero overhead when never enabled.
+pub extern "system" fn QueryPerformanceCounter(out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let max_ms = victory_gpu::max_frame_dt_ms();
+    if max_ms <= 0.0 && !QPC_CLAMP_USED.load(std::sync::atomic::Ordering::Relaxed) {
+        return host::query_performance_counter(out);
+    }
+    if max_ms > 0.0 {
+        QPC_CLAMP_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut real = 0i64;
+    let ok = host::query_performance_counter(&mut real);
+    if ok == 0 {
+        return 0;
+    }
+    static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let freq = *FREQ.get_or_init(host::query_performance_frequency);
+    let frame = victory_gpu::frames_begun();
+    let virt = {
+        let mut st = QPC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.advance(real, freq, frame, max_ms)
+    };
+    // SAFETY: checked non-null; the title passes a writable LARGE_INTEGER pointer.
+    unsafe { out.write(virt) };
+    ok
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -545,6 +810,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-processtopology-*",
+            "api-ms-win-core-profile-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -572,7 +838,11 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadPriorityBoost),
+            hle_export!(SetProcessPriorityBoost),
+            hle_export!(CreateThread),
             hle_export!(SetThreadGroupAffinity),
+            hle_export!(QueryPerformanceCounter),
         ],
     }
 }
@@ -677,6 +947,18 @@ mod host {
         unsafe { TerminateProcess(process, code) }
     }
 
+    pub(super) fn query_performance_counter(out: *mut i64) -> i32 {
+        // SAFETY: forwarding non-null output pointer to host `QueryPerformanceCounter`.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(out) }
+    }
+
+    pub(super) fn query_performance_frequency() -> i64 {
+        let mut freq = 0i64;
+        // SAFETY: stack local output pointer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut freq) };
+        freq.max(1)
+    }
+
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
@@ -773,6 +1055,18 @@ mod host {
         std::process::exit(code as i32)
     }
 
+    pub(super) fn query_performance_counter(out: *mut i64) -> i32 {
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(0) };
+        }
+        1
+    }
+
+    pub(super) fn query_performance_frequency() -> i64 {
+        10_000_000
+    }
+
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
 
     pub(super) fn report_unhandled(_: *const c_void) {}
@@ -820,6 +1114,54 @@ mod tests {
         assert_eq!(cap1, [-15, -1, 0, 1, 1, 15]);
         let cap2: Vec<i32> = [-15, -1, 0, 1, 2, 15].into_iter().map(|p| cap_title_priority(p, 2)).collect();
         assert_eq!(cap2, [-15, -1, 0, 1, 2, 15]);
+    }
+
+    #[test]
+    fn priority_boost_override_only_changes_disable_when_enabled() {
+        assert_eq!(effective_disable_priority_boost(0, false), 0);
+        assert_eq!(effective_disable_priority_boost(1, false), 1);
+        assert_eq!(effective_disable_priority_boost(0, true), 0);
+        assert_eq!(effective_disable_priority_boost(1, true), 0);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn denormals_trampoline_sets_ftz_daz_on_spawned_thread_only() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            CreateThread as HostCreateThread, INFINITE, WaitForSingleObject,
+        };
+        unsafe extern "system" fn read_csr(out: *mut c_void) -> u32 {
+            let csr = read_mxcsr();
+            // SAFETY: valid stack pointer owned by caller until join.
+            unsafe { *out.cast::<u32>() = csr };
+            0
+        }
+        let caller_before = read_mxcsr();
+        let mut child_csr = 0u32;
+        let ctx = Box::into_raw(Box::new(DenormalsTrampolineCtx {
+            start: read_csr,
+            param: (&raw mut child_csr).cast(),
+        }));
+        // SAFETY: spawning a short-lived thread with our trampoline and waiting for completion.
+        let handle = unsafe {
+            HostCreateThread(
+                std::ptr::null(),
+                0,
+                Some(denormals_thread_trampoline),
+                ctx.cast(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!handle.is_null());
+        unsafe {
+            WaitForSingleObject(handle, INFINITE);
+            CloseHandle(handle);
+        }
+        let caller_after = read_mxcsr();
+        assert_eq!(child_csr & 0x8040, 0x8040, "child thread must have FTZ|DAZ set");
+        assert_eq!(caller_after, caller_before, "caller thread MXCSR must remain untouched");
     }
 
     #[test]
@@ -948,5 +1290,40 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[test]
+    fn virtual_qpc_is_monotonic_and_clamps_slow_frames() {
+        const FREQ: i64 = 10_000_000; // 10 MHz -> 10,000 ticks/ms
+        let ms = |n: i64| n * 10_000;
+        let mut q = VirtualQpc::new();
+
+        // Boot (`frame == 0`): 1:1 even over long stretches.
+        assert_eq!(q.advance(ms(1000), FREQ, 0, 33.0), ms(1000));
+        assert_eq!(q.advance(ms(1500), FREQ, 0, 33.0), ms(1500));
+
+        // Normal 30+ fps (`frame == 1`, 20 ms <= 33 ms): zero slowdown.
+        assert_eq!(q.advance(ms(1520), FREQ, 1, 33.0), ms(1520));
+
+        // Slow frame (`frame == 2`, 150 ms with 33 ms cap): 33 ms + 0.05 * 117 ms = 38.85 ms.
+        let v_before = q.advance(ms(1520), FREQ, 2, 33.0);
+        let v_after = q.advance(ms(1670), FREQ, 2, 33.0);
+        assert_eq!(v_after - v_before, ms(33) + (ms(117) / 20));
+
+        // Tight spin-wait inside the same slow frame still advances monotonically at 0.05x.
+        let mut prev = v_after;
+        let mut real = ms(1670);
+        for _ in 0..1000 {
+            real += 100; // +10 us per poll -> 10 ms total
+            let cur = q.advance(real, FREQ, 2, 33.0);
+            assert!(cur >= prev);
+            prev = cur;
+        }
+        assert!(prev > v_after, "spin-wait must still make forward progress");
+        assert_eq!(prev - v_after, ms(10) / 20);
+
+        // Live-toggled OFF (`max_ms == 0.0`): 1:1 continuous without jumping.
+        let v_off = q.advance(real + ms(50), FREQ, 3, 0.0);
+        assert_eq!(v_off - prev, ms(50));
     }
 }

@@ -180,6 +180,122 @@ pub(crate) fn emu_read_state() -> D3D12_RESOURCE_STATES {
     }
 }
 
+/// Maximum draws queued in one Ping-Pong mesh emulation bank for legacy
+/// CPU-sub-allocated batches (`VICTORY_MESH_PINGPONG=0` disables).
+pub(crate) const EMU_PINGPONG_LEGACY_MAX_SLOTS: usize = 64;
+
+/// Maximum draws queued in one Ping-Pong mesh emulation bank when GPU
+/// exact-size bump-packing (`@mesh_packed_idx=1`) is active (matches
+/// `crate::indirect::batch::JOBS`).
+pub(crate) const EMU_PINGPONG_MAX_SLOTS: usize = 256;
+
+/// Whether emulated mesh batching uses two single-resource Ping-Pong banks
+/// (`2 × 128 MB = 256 MB` on 8 GB cards) with dynamic per-pipeline sub-slot
+/// sizing, 1 barrier per bank, and CS/GFX overlap (`VICTORY_MESH_PINGPONG=0`
+/// disables; default ON when `VICTORY_MESH_BATCH > 1`).
+pub(crate) fn mesh_pingpong_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        mesh_batch_slots() > 1
+            && std::env::var_os("VICTORY_MESH_PINGPONG").is_none_or(|v| v != "0")
+    })
+}
+
+/// Live `@mesh_batch` override (0 if unset).
+pub(crate) fn mesh_batch_live() -> usize {
+    MESH_BATCH_LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Byte stride per batch slot in `MeshEmuBuffers::meta_buf` for wave-compacted
+/// indexed draws (`VICTORY_EMU_COMPACT`). Each slot holds 16 bytes of legacy
+/// multi-record metadata followed by a 20-byte `D3D12_DRAW_INDEXED_ARGUMENTS`
+/// record at [`EMU_META_DRAW_OFFSET`].
+pub(crate) const EMU_META_STRIDE: u64 = 64;
+/// Byte offset of `D3D12_DRAW_INDEXED_ARGUMENTS` inside each `meta_buf` slot.
+pub(crate) const EMU_META_DRAW_OFFSET: u64 = 16;
+
+/// Whether emulated indexed mesh draws compact surviving primitives via wave
+/// ballot into `MeshEmuBuffers::meta_buf` (`VICTORY_EMU_COMPACT=0` disables;
+/// default ON when `VICTORY_EMU_INDEXED=1` and `VICTORY_EMU_FAST!=0`).
+pub(crate) fn emu_compact_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        victory_shader::emit::emu_indexed_on()
+            && victory_shader::emit::emu_fast_on()
+            && std::env::var_os("VICTORY_EMU_COMPACT").is_none_or(|v| v != "0")
+    })
+}
+
+/// `VICTORY_EMU_VRAM_META=0` keeps `meta_init` in UPLOAD heap instead of
+/// uploading it once to resident DEFAULT VRAM (default ON).
+pub(crate) fn emu_vram_meta_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EMU_VRAM_META").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_EMU_TIGHT_SLOTS=0` reverts Ping-Pong indirect slot tiers to the
+/// Round 3 thresholds (default ON: 700-group safe tiers -> 2x more draws/bank).
+pub(crate) fn emu_tight_slots_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EMU_TIGHT_SLOTS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_EMU_DIRECT_BATCH=0` disables batching + wave-compacting direct
+/// `draw_mesh(x)` calls into the Ping-Pong bank (default ON when Ping-Pong is ON).
+pub(crate) fn emu_direct_batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        mesh_pingpong_on()
+            && std::env::var_os("VICTORY_EMU_DIRECT_BATCH").is_none_or(|v| v != "0")
+    })
+}
+
+pub(crate) struct MeshEmuPingPong {
+    pub(crate) banks: [(ID3D12Resource, u64); 2],
+    pub(crate) bank_bytes: u64,
+    pub(crate) metas: [(ID3D12Resource, u64); 2],
+    pub(crate) meta_bytes: u64,
+    pub(crate) meta_init: ID3D12Resource,
+    /// Dedicated indirect-argument + compaction meta buffers for
+    /// `@mesh_packed_idx=1` (`256` slots × 64 B + trailing stride guard =
+    /// 16,640 B per bank). Kept separate from `metas` so direct `draw_mesh`
+    /// `CopyBufferRegion` resets never overwrite pre-initialized packed slots.
+    pub(crate) packed_metas: [(ID3D12Resource, u64); 2],
+    pub(crate) packed_meta_bytes: u64,
+}
+
+impl MeshEmuPingPong {
+    /// Picks a dynamic sub-slot size inside one Ping-Pong bank for a pipeline
+    /// whose meshlet groups take `group_bytes` bytes each.
+    /// With `VICTORY_EMU_TIGHT_SLOTS=1` (default ON), guarantees >= 710 groups
+    /// per indirect draw (> 657 max observed in GTA 6) across 2/4/8/16/32 MiB tiers.
+    pub(crate) fn slot_bytes_for(&self, group_bytes: u64) -> u64 {
+        let cap = self.bank_bytes;
+        let pick: u64 = if emu_tight_slots_on() {
+            if group_bytes <= 2_800 {
+                2 << 20
+            } else if group_bytes <= 5_800 {
+                4 << 20
+            } else if group_bytes <= 11_800 {
+                8 << 20
+            } else if group_bytes <= 23_600 {
+                16 << 20
+            } else {
+                32 << 20
+            }
+        } else if group_bytes <= 4_096 {
+            4 << 20
+        } else if group_bytes <= 10_240 {
+            8 << 20
+        } else if group_bytes <= 22_528 {
+            16 << 20
+        } else {
+            32 << 20
+        };
+        pick.min(cap)
+    }
+}
+
 pub(crate) struct MeshEmuBuffers {
     pub(crate) slots: Vec<(ID3D12Resource, u64)>,
     pub(crate) out_buf: ID3D12Resource,
@@ -187,6 +303,9 @@ pub(crate) struct MeshEmuBuffers {
     pub(crate) out_size: u64,
     pub(crate) meta_buf: ID3D12Resource,
     pub(crate) meta_gpu: u64,
+    pub(crate) meta_init_buf: ID3D12Resource,
+    pub(crate) meta_bytes: u64,
+    pub(crate) pingpong: Option<MeshEmuPingPong>,
 }
 
 pub(crate) struct Host {
@@ -510,6 +629,24 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 /// 32 on NVIDIA, 64 on AMD.
 static HOST_MAX_WAVE: AtomicU32 = AtomicU32::new(0);
 
+/// Actual PCI vendor ID of the host adapter (not wave width, since other
+/// vendors can be wave32). Used for capped-heap NVIDIA view guard (by Taliban).
+static HOST_VENDOR: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the host D3D12 adapter is NVIDIA (`0x10de`).
+pub(crate) fn is_nvidia_adapter() -> bool {
+    HOST_VENDOR.load(Ordering::Relaxed) == 0x10de
+}
+
+/// Hardware Variable Rate Shading tier (`D3D12_OPTIONS6::VariableShadingRateTier`,
+/// 0 = unsupported, 1 = Tier 1, 2 = Tier 2). Used to gate `@vrs_tier1`.
+static HOST_VRS_TIER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+pub(crate) fn host_vrs_tier() -> u8 {
+    HOST_VRS_TIER.load(Ordering::Relaxed)
+}
+
 /// Whether the host GPU has a max wave size of 32 (NVIDIA).
 #[inline]
 pub(crate) fn is_wave32_host() -> bool {
@@ -738,17 +875,48 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    // Back off futile pressure trim storms for 10 s when shared GPU memory
+    // stays high and trimming freed nothing (`@trim_backoff=0` or
+    // `VICTORY_TRIM_BACKOFF=0` restores legacy every-second trimming; default ON).
+    // Never suppresses trims when `critical_commit()` is true.
+    // CREDITS: xSavunBeyHD/Nextena commit b0c73bd (GPL-3).
+    let trim_backoff = crate::live_on!(crate::switch::LiveFlag::TrimBackoff, "VICTORY_TRIM_BACKOFF");
+    static FUTILE_TRIM_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const FUTILE_BACKOFF_MS: u64 = 10_000;
+    const FUTILE_MIN_FREED_BYTES: u64 = 32 << 20;
+    let critical = crate::residency::critical_commit();
+    let backed_off = trim_backoff && !critical && now < FUTILE_TRIM_UNTIL_MS.load(Ordering::Relaxed);
+    if crate::residency::pressured() && !backed_off {
+        let before_shared = host().and_then(|h| h.video_memory()).map_or(0, |[_, _, _, s]| s);
         trim_spare_chunks();
         crate::texback::trim_spare();
+        if trim_backoff && !critical && crate::residency::shared_pressured() {
+            let after_shared = host().and_then(|h| h.video_memory()).map_or(before_shared, |[_, _, _, s]| s);
+            if before_shared.saturating_sub(after_shared) < FUTILE_MIN_FREED_BYTES {
+                let was = FUTILE_TRIM_UNTIL_MS.swap(now + FUTILE_BACKOFF_MS, Ordering::Relaxed);
+                if was <= now {
+                    tracing::info!(
+                        shared_mib = after_shared >> 20,
+                        "pressure trim freed <32 MiB shared GPU memory: backing off for 10 s (@trim_backoff=0 disables)"
+                    );
+                }
+            }
+        }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
-    crate::resource::compact();
-    crate::descriptor::host::bump_view_cache_epoch();
+    let res_went = crate::resource::let_go_idle();
+    let res_moved = crate::resource::compact();
+    // Under `@tables_fast=1`, `shadow::let_go_idle` already bumps epoch when `n > 0`
+    // and `resource::let_go_idle` already bumps per-resource `RES_GEN`, so only
+    // bump the global epoch if compaction moved textures (avoids wiping all 4
+    // recording threads' persistent `ListViews` caches every 1.0 s when idle!).
+    if !crate::descriptor::host::tables_fast_on() || res_moved {
+        let _ = res_went;
+        crate::descriptor::host::bump_view_cache_epoch();
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1381,13 +1549,31 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
+            let int64_supported = o1.Int64ShaderOps.as_bool();
+            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, int64_supported, "host wave lanes");
             HOST_MAX_WAVE.store(o1.WaveLaneCountMax, Ordering::Relaxed);
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
+            victory_shader::emit::set_host_int64(int64_supported);
+            if !victory_shader::emit::host_int64() {
+                tracing::info!(
+                    int64_supported,
+                    "emulating 64-bit integer shader ops in 32-bit arithmetic (VICTORY_EMULATE_INT64)"
+                );
+            }
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+        }
+        // Query hardware VRS tier for opt-in Tier-1 VRS (`@vrs_tier1` / `VICTORY_VRS`).
+        let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o6).cast(), size_of_val(&o6) as u32)
+            .is_ok()
+        {
+            let tier = o6.VariableShadingRateTier.0 as u8;
+            HOST_VRS_TIER.store(tier, Ordering::Relaxed);
+            tracing::info!(tier, "host Variable Rate Shading tier");
         }
         let mut opt7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
         let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
@@ -1478,6 +1664,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+            HOST_VENDOR.store(desc.VendorId, Ordering::Relaxed);
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
                 adapter = name.trim_end_matches('\0'),
@@ -1821,10 +2008,16 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
-    /// Bitmask of `MeshEmuBuffers::slots` currently left in
-    /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` on this list; all
-    /// cleared back to `UNORDERED_ACCESS` before the next batch or on `close()`.
+    /// Bitmask of `MeshEmuBuffers::slots` (or Ping-Pong banks `0..2`) currently
+    /// left in `emu_read_state()` on this list; all cleared back to
+    /// `UNORDERED_ACCESS` before reuse or on `close()`.
     emu_in_srv: AtomicU16,
+    /// Bitmask of `meta_buf` (bit 0) / Ping-Pong `metas[0..2]` (bits 0..2)
+    /// currently left in `INDIRECT_ARGUMENT` state; restored to
+    /// `UNORDERED_ACCESS` before reuse or on `close()`.
+    emu_meta_indirect: std::sync::atomic::AtomicU8,
+    /// Current hardware VRS shading rate mirrored on this list (`D3D12_SHADING_RATE.0 as u8`).
+    vrs_rate: std::sync::atomic::AtomicU8,
     /// Whether a shader/UAV write occurred since the last global UAV barrier (`VICTORY_PRECISE_BARRIERS`).
     uav_dirty: std::sync::atomic::AtomicBool,
     /// Whether any GPU work (including read-only draws/copies/clears) occurred since the last global UAV barrier.
@@ -1853,6 +2046,12 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_EMU_HISTOGRAM=1`: one-frame GPU readback buffer of
+    /// `(clamped_gx: u32, index_count: u32)` for indirect emulated mesh draws.
+    #[cfg(feature = "diagnostics")]
+    emu_hist: OnceLock<Option<ID3D12Resource>>,
+    #[cfg(feature = "diagnostics")]
+    emu_hist_compact: Mutex<Vec<bool>>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -2204,7 +2403,7 @@ fn make_prelude_list(
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
-const STAMPS: u32 = 4096;
+const STAMPS: u32 = 8192;
 
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
@@ -2703,7 +2902,7 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 
 /// Indirect records that ran empty for want of their list's budget, and the
 /// largest cost of one (told from 2^22 on), likewise.
-static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
@@ -2719,9 +2918,122 @@ fn card_budget() -> bool {
 /// ones logged with their commands (`VICTORY_GPU_TIMING`, diagnostics
 /// builds; the commands are noted with `VICTORY_D3D12_DRED` on).
 #[cfg(feature = "diagnostics")]
-fn timing() -> bool {
+pub(crate) fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
+}
+
+/// `VICTORY_EMU_HISTOGRAM=1` (diagnostics): captures ONE steady-state world
+/// frame of exact GPU-readback `(clamped_gx, index_count)` for every indirect
+/// emulated mesh draw, then turns off so timing frames are unaffected.
+#[cfg(feature = "diagnostics")]
+fn emu_hist_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EMU_HISTOGRAM"))
+}
+
+#[cfg(feature = "diagnostics")]
+static EMU_HIST_STATE: AtomicU32 = AtomicU32::new(0); // 0=idle, 1=capturing, 2=cooldown
+#[cfg(feature = "diagnostics")]
+static EMU_HIST_COOLDOWN: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diagnostics")]
+static EMU_HIST_WORLD_SECS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diagnostics")]
+static EMU_HIST_ACC: Mutex<Vec<(u32, Option<u32>)>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn emu_hist_capturing() -> bool {
+    emu_hist_enabled() && EMU_HIST_STATE.load(Ordering::Relaxed) == 1
+}
+
+#[cfg(feature = "diagnostics")]
+fn emu_hist_note_draws(draws_per_frame: f64) {
+    if !emu_hist_enabled() {
+        return;
+    }
+    if draws_per_frame >= 4000.0 {
+        EMU_HIST_WORLD_SECS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn emu_hist_on_present() {
+    if !emu_hist_enabled() {
+        return;
+    }
+    let st = EMU_HIST_STATE.load(Ordering::Relaxed);
+    if st == 1 {
+        EMU_HIST_STATE.store(2, Ordering::Relaxed);
+        EMU_HIST_COOLDOWN.store(60, Ordering::Relaxed);
+        let samples = std::mem::take(&mut *EMU_HIST_ACC.lock().unwrap_or_else(|e| e.into_inner()));
+        if !samples.is_empty() {
+            let n = samples.len();
+            let mut gx0 = 0usize;
+            let mut gx_pos_idx0 = 0usize;
+            let mut gx1_2 = 0usize;
+            let mut gx3_16 = 0usize;
+            let mut gx_gt16 = 0usize;
+            let mut compact_n = 0usize;
+            let mut idx0_total = 0usize;
+            let mut gx_sum = 0u64;
+            let mut gx_max = 0u32;
+            let mut gxs: Vec<u32> = Vec::with_capacity(n);
+            for (gx, idx) in samples {
+                gxs.push(gx);
+                gx_sum += u64::from(gx);
+                gx_max = gx_max.max(gx);
+                match gx {
+                    0 => gx0 += 1,
+                    1..=2 => gx1_2 += 1,
+                    3..=16 => gx3_16 += 1,
+                    _ => gx_gt16 += 1,
+                }
+                if let Some(ic) = idx {
+                    compact_n += 1;
+                    if ic == 0 {
+                        idx0_total += 1;
+                        if gx > 0 {
+                            gx_pos_idx0 += 1;
+                        }
+                    }
+                }
+            }
+            gxs.sort_unstable();
+            let p50 = gxs[n / 2];
+            let p90 = gxs[(n * 9) / 10];
+            let pct = |k: usize, d: usize| 100.0 * k as f64 / d.max(1) as f64;
+            tracing::info!(
+                "emu mesh indirect histogram (1 frame, N={n}, compact={compact_n}): \
+                 gx==0: {gx0} ({:.1}%), gx>0 & idx==0: {gx_pos_idx0} ({:.1}% of all, {:.1}% of compact), \
+                 idx==0 total: {idx0_total} ({:.1}% of compact) | \
+                 gx==1..2: {gx1_2} ({:.1}%), gx==3..16: {gx3_16} ({:.1}%), gx>16: {gx_gt16} ({:.1}%) | \
+                 gx mean={:.2}, p50={p50}, p90={p90}, max={gx_max}",
+                pct(gx0, n),
+                pct(gx_pos_idx0, n),
+                pct(gx_pos_idx0, compact_n),
+                pct(idx0_total, compact_n),
+                pct(gx1_2, n),
+                pct(gx3_16, n),
+                pct(gx_gt16, n),
+                gx_sum as f64 / n as f64,
+            );
+        }
+        return;
+    }
+    if st == 2 {
+        let left = EMU_HIST_COOLDOWN.load(Ordering::Relaxed);
+        if left > 1 {
+            EMU_HIST_COOLDOWN.store(left - 1, Ordering::Relaxed);
+        } else {
+            EMU_HIST_STATE.store(0, Ordering::Relaxed);
+        }
+        return;
+    }
+    // Wait until world has been running at >=4000 draws/frame for at least 5 seconds
+    if EMU_HIST_WORLD_SECS.load(Ordering::Relaxed) >= 5 {
+        EMU_HIST_ACC.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        EMU_HIST_STATE.store(1, Ordering::Relaxed);
+    }
 }
 
 /// Names a host object for the device-removed report, which names the
@@ -5737,6 +6049,189 @@ impl Host {
                     name(&res, || label.to_owned());
                     Ok(res)
                 };
+                let make_meta_init = |bytes: u64, slot_n: usize| -> windows::core::Result<ID3D12Resource> {
+                    let up_heap = D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_UPLOAD,
+                        ..Default::default()
+                    };
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: bytes,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_NONE,
+                        ..Default::default()
+                    };
+                    let mut res: Option<ID3D12Resource> = None;
+                    // SAFETY: valid UPLOAD-heap buffer for zeroing `meta_buf` slots.
+                    unsafe {
+                        self.device.CreateCommittedResource(
+                            &up_heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                            None,
+                            &mut res,
+                        )?;
+                    }
+                    let res = res.ok_or_else(windows::core::Error::empty)?;
+                    name(&res, || "mesh_emu_meta_init_upload".to_owned());
+                    let mut ptr = std::ptr::null_mut();
+                    // SAFETY: mapping freshly created UPLOAD buffer to write initial draw args.
+                    unsafe {
+                        res.Map(0, None, Some(&mut ptr))?;
+                        std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
+                        let words = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (bytes / 4) as usize);
+                        for i in 0..slot_n {
+                            // `D3D12_DRAW_INDEXED_ARGUMENTS` at `+16`: `{ IndexCount=0, InstanceCount=1, ... }`.
+                            let base = (i * (EMU_META_STRIDE as usize / 4)) + (EMU_META_DRAW_OFFSET as usize / 4);
+                            if base + 1 < words.len() {
+                                words[base + 1] = 1;
+                            }
+                        }
+                        res.Unmap(0, None);
+                    }
+                    if emu_vram_meta_on() {
+                        // Upload once into a resident DEFAULT-VRAM `COPY_SOURCE` buffer so
+                        // `emu_begin_bank` / `emu_begin_batch` never pulls across PCIe.
+                        let vram_res: windows::core::Result<ID3D12Resource> = (|| unsafe {
+                            let mut dst: Option<ID3D12Resource> = None;
+                            self.device.CreateCommittedResource(
+                                &heap,
+                                D3D12_HEAP_FLAG_NONE,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                None,
+                                &mut dst,
+                            )?;
+                            let dst = dst.ok_or_else(windows::core::Error::empty)?;
+                            name(&dst, || "mesh_emu_meta_init_vram".to_owned());
+                            let q: ID3D12CommandQueue = self.device.CreateCommandQueue(
+                                &D3D12_COMMAND_QUEUE_DESC {
+                                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                    ..Default::default()
+                                },
+                            )?;
+                            let alloc: ID3D12CommandAllocator = self
+                                .device
+                                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                            let cmd: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                                0,
+                                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                &alloc,
+                                None,
+                            )?;
+                            cmd.CopyBufferRegion(&dst, 0, &res, 0, bytes);
+                            cmd.ResourceBarrier(&[transition(
+                                &dst,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )]);
+                            cmd.Close()?;
+                            let base_cmd: ID3D12CommandList = cmd.cast()?;
+                            q.ExecuteCommandLists(&[Some(base_cmd)]);
+                            let fence: ID3D12Fence =
+                                self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                            q.Signal(&fence, 1)?;
+                            if fence.GetCompletedValue() < 1 {
+                                let ev = CreateEventW(None, false, false, None)?;
+                                fence.SetEventOnCompletion(1, ev)?;
+                                WaitForSingleObject(ev, INFINITE);
+                                let _ = windows::Win32::Foundation::CloseHandle(ev);
+                            }
+                            Ok(dst)
+                        })();
+                        if let Ok(vram) = vram_res {
+                            return Ok(vram);
+                        }
+                    }
+                    Ok(res)
+                };
+                if mesh_pingpong_on() {
+                    let total_bytes = out_size.saturating_mul(slot_count as u64);
+                    let bank_bytes = (total_bytes / 2).max(out_size);
+                    let pp_meta_bytes = (EMU_PINGPONG_LEGACY_MAX_SLOTS as u64 * EMU_META_STRIDE).max(META_SIZE);
+                    // Trailing +1 slot guarantees `slot 255` at offset `255*64 + 8`
+                    // with `ByteStride = 64` stays strictly within buffer bounds.
+                    let packed_meta_bytes = ((EMU_PINGPONG_MAX_SLOTS as u64 + 1) * EMU_META_STRIDE)
+                        .div_ceil(256)
+                        * 256;
+                    match (
+                        make(bank_bytes, "mesh_emu_bank_0"),
+                        make(bank_bytes, "mesh_emu_bank_1"),
+                        make(pp_meta_bytes, "mesh_emu_meta_0"),
+                        make(pp_meta_bytes, "mesh_emu_meta_1"),
+                        make_meta_init(pp_meta_bytes, EMU_PINGPONG_LEGACY_MAX_SLOTS),
+                        make(packed_meta_bytes, "mesh_emu_packed_meta_0"),
+                        make(packed_meta_bytes, "mesh_emu_packed_meta_1"),
+                    ) {
+                        (Ok(b0), Ok(b1), Ok(m0), Ok(m1), Ok(m_init), Ok(pm0), Ok(pm1)) => {
+                            // SAFETY: plain GPU virtual address queries on live buffers.
+                            let (b0_gpu, b1_gpu, m0_gpu, m1_gpu, pm0_gpu, pm1_gpu) = unsafe {
+                                (
+                                    b0.GetGPUVirtualAddress(),
+                                    b1.GetGPUVirtualAddress(),
+                                    m0.GetGPUVirtualAddress(),
+                                    m1.GetGPUVirtualAddress(),
+                                    pm0.GetGPUVirtualAddress(),
+                                    pm1.GetGPUVirtualAddress(),
+                                )
+                            };
+                            let fallback_size = bank_bytes.min(32 << 20);
+                            tracing::info!(
+                                pingpong = true,
+                                banks = 2,
+                                bank_mb = bank_bytes >> 20,
+                                total_mb = (bank_bytes * 2) >> 20,
+                                max_slots = EMU_PINGPONG_MAX_SLOTS,
+                                legacy_max_slots = EMU_PINGPONG_LEGACY_MAX_SLOTS,
+                                meta_bytes = pp_meta_bytes,
+                                packed_meta_bytes,
+                                emu_fast = victory_shader::emit::emu_fast_on(),
+                                emu_pack = victory_shader::emit::emu_pack_on(),
+                                emu_compact = emu_compact_on(),
+                                vram_meta = emu_vram_meta_on(),
+                                tight_slots = emu_tight_slots_on(),
+                                direct_batch = emu_direct_batch_on(),
+                                "allocated Polaris mesh emulation ring"
+                            );
+                            return Some(MeshEmuBuffers {
+                                slots: vec![(b0.clone(), b0_gpu)],
+                                out_buf: b0.clone(),
+                                out_gpu: b0_gpu,
+                                out_size: fallback_size,
+                                meta_buf: m0.clone(),
+                                meta_gpu: m0_gpu,
+                                meta_init_buf: m_init.clone(),
+                                meta_bytes: pp_meta_bytes,
+                                pingpong: Some(MeshEmuPingPong {
+                                    banks: [(b0, b0_gpu), (b1, b1_gpu)],
+                                    bank_bytes,
+                                    metas: [(m0, m0_gpu), (m1, m1_gpu)],
+                                    meta_bytes: pp_meta_bytes,
+                                    meta_init: m_init,
+                                    packed_metas: [(pm0, pm0_gpu), (pm1, pm1_gpu)],
+                                    packed_meta_bytes,
+                                }),
+                            });
+                        }
+                        (Err(e), ..)
+                        | (_, Err(e), ..)
+                        | (_, _, Err(e), ..)
+                        | (_, _, _, Err(e), ..)
+                        | (_, _, _, _, Err(e), ..)
+                        | (_, _, _, _, _, Err(e), ..)
+                        | (_, _, _, _, _, _, Err(e)) => {
+                            tracing::warn!(error = %e, bank_mb = bank_bytes >> 20, "Ping-Pong mesh ring failed; falling back to separate slots");
+                        }
+                    }
+                }
                 let mut slots = Vec::with_capacity(slot_count);
                 for i in 0..slot_count {
                     match make(out_size, &format!("mesh_emu_out_{i}")) {
@@ -5760,15 +6255,21 @@ impl Host {
                         }
                     }
                 }
-                match make(META_SIZE, "mesh_emu_meta") {
-                    Ok(meta_buf) => {
+                let meta_bytes = (slots.len() as u64 * EMU_META_STRIDE).max(META_SIZE);
+                match (make(meta_bytes, "mesh_emu_meta"), make_meta_init(meta_bytes, slots.len())) {
+                    (Ok(meta_buf), Ok(meta_init_buf)) => {
                         // SAFETY: plain GPU virtual address query on a live buffer.
                         let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
                         let (out_buf, out_gpu) = (slots[0].0.clone(), slots[0].1);
                         tracing::info!(
+                            pingpong = false,
                             slots = slots.len(),
                             slot_mb = out_size >> 20,
                             total_mb = (out_size * slots.len() as u64) >> 20,
+                            meta_bytes,
+                            emu_fast = victory_shader::emit::emu_fast_on(),
+                            emu_pack = victory_shader::emit::emu_pack_on(),
+                            emu_compact = emu_compact_on(),
                             "allocated Polaris mesh emulation ring"
                         );
                         Some(MeshEmuBuffers {
@@ -5778,9 +6279,12 @@ impl Host {
                             out_size,
                             meta_buf,
                             meta_gpu,
+                            meta_init_buf,
+                            meta_bytes,
+                            pingpong: None,
                         })
                     }
-                    Err(e) => {
+                    (Err(e), _) | (_, Err(e)) => {
                         tracing::warn!(error = %e, "no mesh emulation meta buffer");
                         None
                     }
@@ -6081,7 +6585,7 @@ impl Host {
                     ),
                 );
             }
-            Ok(HostList {
+            let out = HostList {
                 allocator: Mutex::new(Some(allocator)),
                 prelude_allocator,
                 list: rec::Rec::new(list),
@@ -6099,6 +6603,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 emu_in_srv: AtomicU16::new(0),
+                emu_meta_indirect: std::sync::atomic::AtomicU8::new(0),
+                vrs_rate: std::sync::atomic::AtomicU8::new(0),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
                 work_dirty: std::sync::atomic::AtomicBool::new(true),
                 coming: Mutex::default(),
@@ -6110,7 +6616,14 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
-            })
+                #[cfg(feature = "diagnostics")]
+                emu_hist: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                emu_hist_compact: Mutex::default(),
+            };
+            #[cfg(feature = "diagnostics")]
+            out.note_timing(|| "list_prelude setup".to_owned());
+            Ok(out)
         }
     }
 
@@ -7579,7 +8092,7 @@ impl Host {
         }
         let pp_card = crate::prep_parts::start();
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
-        crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_card);
+        crate::prep_parts::stop_copy(crate::prep_parts::COPY_CARD_RECORD, pp_card);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
@@ -7687,7 +8200,7 @@ impl Host {
             let pp_pr = crate::prep_parts::start();
             // SAFETY: our swap chain; no other thread calls it until this
             // present is counted made ([`present_off_line`]).
-            let _ = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
+            let _ = unsafe { chain.Present(0, present_flags()) };
             crate::prep_parts::stop(crate::prep_parts::Part::WaitPresent, pp_pr);
             PRESENTS_MADE.fetch_add(1, Ordering::Release);
         }
@@ -7958,7 +8471,7 @@ impl Host {
         // what they write.
         // Or the reads are done on the card, behind the flights.
         let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
-        crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_t);
+        crate::prep_parts::stop_copy(crate::prep_parts::COPY_CARD_STEPS, pp_t);
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
@@ -8058,7 +8571,7 @@ impl Host {
         // steps, in one walk over them ([`one_walk`]).
         let pp_t = crate::prep_parts::start();
         let walked = (refresh_front() && one_walk()).then(|| batch.gather(runs, &parts));
-        crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_t);
+        crate::prep_parts::stop_copy(crate::prep_parts::COPY_GATHER, pp_t);
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         let pp_watch = crate::prep_parts::start();
@@ -8150,7 +8663,7 @@ impl Host {
                 let plan = list.plan_prelude(&uploads);
                 plans.push((plan, uploads));
             }
-            crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_copies);
+            crate::prep_parts::stop_copy(crate::prep_parts::COPY_PLANS, pp_copies);
             if preludes_off_line && prelude_offline_batch() {
                 #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
                 for (_run, (list, (plan, uploads))) in runs.iter().zip(plans).enumerate() {
@@ -8201,12 +8714,12 @@ impl Host {
                 pb
             }
         } else {
-            crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_copies);
+            crate::prep_parts::stop_copy(crate::prep_parts::COPY_PLANS, pp_copies);
             #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
             for (_run, list) in runs.iter().enumerate() {
                 let pp_rd = crate::prep_parts::start();
                 let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
-                crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_rd);
+                crate::prep_parts::stop_copy(crate::prep_parts::COPY_DEFERRED, pp_rd);
                 firsts.push(lists.len());
                 let pp_pre = crate::prep_parts::start();
                 if preludes_off_line && uploads.is_empty() {
@@ -8261,14 +8774,14 @@ impl Host {
         let flown = late && relay();
         // (Published: the thread that sends it waits, for the flights it sent.)
         if flown && !publish && self.card_results_low() {
-            crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_tail);
+            crate::prep_parts::stop_copy(crate::prep_parts::COPY_TAIL, pp_tail);
             let pp_wf = crate::prep_parts::start();
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
             crate::prep_parts::stop(crate::prep_parts::Part::WaitFence, pp_wf);
         } else {
-            crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_tail);
+            crate::prep_parts::stop_copy(crate::prep_parts::COPY_TAIL, pp_tail);
         }
         let pp_card = crate::prep_parts::start();
         // What shaders may write through views they pick: last, so that no
@@ -8291,7 +8804,7 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
-        crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_card);
+        crate::prep_parts::stop_copy(crate::prep_parts::COPY_PLACED, pp_card);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
             marks.push((lists.len(), crate::copystat::Timed::Compare));
@@ -8506,6 +9019,10 @@ impl Host {
             let _ = (_i, started);
         }
         let _ = &firsts;
+        #[cfg(feature = "diagnostics")]
+        for run in runs {
+            run.emu_hist_readback();
+        }
         if let Some(pb) = prelude_batch {
             give_prelude_batch(this_submission, pb);
         }
@@ -8961,15 +9478,346 @@ impl HostList {
         self.emu_slots_to_uav_batch(1u16 << slot, bufs);
     }
 
-    /// Transitions all slots set in `mask` that are still in `UNORDERED_ACCESS`
-    /// to `NON_PIXEL_SHADER_RESOURCE` in a single batched `ResourceBarrier`.
-    pub(crate) fn emu_slots_to_srv_batch(&self, mask: u16, bufs: &MeshEmuBuffers) {
-        let cur = self.emu_in_srv.load(Ordering::Relaxed);
-        let need = mask & !cur;
-        if need == 0 {
+    /// Ensures `bufs.meta_buf` (`metas[0]` in Ping-Pong mode) is in `UNORDERED_ACCESS`.
+    pub(crate) fn emu_meta_to_uav(&self, bufs: &MeshEmuBuffers) {
+        let prev = self.emu_meta_indirect.fetch_and(!1u8, Ordering::Relaxed);
+        if prev & 1 != 0 {
+            // SAFETY: open list with live DEFAULT-heap mesh emulation meta buffer.
+            unsafe {
+                self.list.ResourceBarrier(&[transition(
+                    &bufs.meta_buf,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+        }
+    }
+
+    /// Prepares one Ping-Pong bank (`bank` in `0..2`) for CS dispatches WITHOUT
+    /// touching the sibling bank (`bank ^ 1`), allowing Polaris to overlap
+    /// Bank `bank` compute shaders with Bank `bank ^ 1` graphics draws.
+    pub(crate) fn emu_begin_bank(&self, bank: usize, compact_slots: usize, bufs: &MeshEmuBuffers) {
+        let Some(ref pp) = bufs.pingpong else {
+            self.emu_begin_batch(compact_slots, bufs);
+            return;
+        };
+        let b = bank & 1;
+        let sbit = 1u16 << b;
+        let mbit = 1u8 << b;
+        let bank_srv = (self.emu_in_srv.load(Ordering::Relaxed) & sbit) != 0;
+        let meta_ind = (self.emu_meta_indirect.load(Ordering::Relaxed) & mbit) != 0;
+        let bank_res = &pp.banks[b].0;
+        let meta_res = &pp.metas[b].0;
+        if compact_slots == 0 {
+            let mut barriers = Vec::with_capacity(2);
+            if bank_srv {
+                barriers.push(transition(
+                    bank_res,
+                    emu_read_state(),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+            if meta_ind {
+                barriers.push(transition(
+                    meta_res,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+            if !barriers.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                self.note_timing(|| "emubank_begin barrier".to_owned());
+                // SAFETY: open list with live Ping-Pong bank/meta resources.
+                unsafe { self.list.ResourceBarrier(&barriers) };
+                self.emu_in_srv.fetch_and(!sbit, Ordering::Relaxed);
+                self.emu_meta_indirect.fetch_and(!mbit, Ordering::Relaxed);
+            }
             return;
         }
-        let mut barriers = Vec::with_capacity(need.count_ones() as usize);
+        let mut barriers = Vec::with_capacity(2);
+        if bank_srv {
+            barriers.push(transition(
+                bank_res,
+                emu_read_state(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
+        let meta_before = if meta_ind {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        };
+        barriers.push(transition(
+            meta_res,
+            meta_before,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        ));
+        let copy_bytes = ((compact_slots as u64) * EMU_META_STRIDE).min(pp.meta_bytes);
+        #[cfg(feature = "diagnostics")]
+        self.note_timing(|| "emubank_begin copy".to_owned());
+        // SAFETY: open list with live Ping-Pong bank, meta, and UPLOAD meta_init.
+        unsafe {
+            self.list.ResourceBarrier(&barriers);
+            self.list
+                .CopyBufferRegion(meta_res, 0, &pp.meta_init, 0, copy_bytes);
+            self.list.ResourceBarrier(&[transition(
+                meta_res,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        self.emu_in_srv.fetch_and(!sbit, Ordering::Relaxed);
+        self.emu_meta_indirect.fetch_and(!mbit, Ordering::Relaxed);
+        self.keep(&pp.meta_init);
+        self.keep(meta_res);
+    }
+
+    /// Transitions one Ping-Pong bank (`bank` in `0..2`) from `UNORDERED_ACCESS`
+    /// to `emu_read_state()` (and optionally its paired meta buffer to
+    /// `INDIRECT_ARGUMENT`) in ONE single `ResourceBarrier`.
+    pub(crate) fn emu_bank_to_srv(
+        &self,
+        bank: usize,
+        meta_to_indirect: bool,
+        bufs: &MeshEmuBuffers,
+    ) {
+        let Some(ref pp) = bufs.pingpong else {
+            return;
+        };
+        let b = bank & 1;
+        let sbit = 1u16 << b;
+        let mbit = 1u8 << b;
+        let need_bank = (self.emu_in_srv.load(Ordering::Relaxed) & sbit) == 0;
+        let need_meta =
+            meta_to_indirect && (self.emu_meta_indirect.load(Ordering::Relaxed) & mbit) == 0;
+        if !need_bank && !need_meta {
+            return;
+        }
+        let mut barriers = Vec::with_capacity(2);
+        if need_bank {
+            barriers.push(transition(
+                &pp.banks[b].0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                emu_read_state(),
+            ));
+        }
+        if need_meta {
+            barriers.push(transition(
+                &pp.metas[b].0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+        }
+        #[cfg(feature = "diagnostics")]
+        self.note_timing(|| "emubank_srv barrier".to_owned());
+        // SAFETY: open list with live Ping-Pong bank/meta resources.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+        if need_bank {
+            self.emu_in_srv.fetch_or(sbit, Ordering::Relaxed);
+        }
+        if need_meta {
+            self.emu_meta_indirect.fetch_or(mbit, Ordering::Relaxed);
+        }
+    }
+
+    /// Transitions any Ping-Pong `packed_metas[0..2]` left in `INDIRECT_ARGUMENT`
+    /// back to `UNORDERED_ACCESS` before `open_batch` binds them as root UAVs.
+    pub(crate) fn emu_packed_metas_to_uav(&self, bufs: &MeshEmuBuffers) {
+        let Some(ref pp) = bufs.pingpong else {
+            return;
+        };
+        let meta = self.emu_meta_indirect.load(Ordering::Relaxed);
+        let mut barriers = Vec::with_capacity(2);
+        let mut clear = 0u8;
+        for b in 0..2usize {
+            let bit = 1u8 << (b + 2);
+            if (meta & bit) != 0 {
+                barriers.push(transition(
+                    &pp.packed_metas[b].0,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                clear |= bit;
+            }
+        }
+        if !barriers.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            self.note_timing(|| "emubank_begin barrier".to_owned());
+            // SAFETY: open list with live Ping-Pong packed_metas resources.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+            self.emu_meta_indirect.fetch_and(!clear, Ordering::Relaxed);
+        }
+    }
+
+    /// Prepares one Ping-Pong bank (`bank` in `0..2`) and its paired
+    /// `packed_metas[bank]` for `@mesh_packed_idx=1` CS dispatches without
+    /// running `CopyBufferRegion` (`SOURCE_8_FAST` initializes each slot directly).
+    pub(crate) fn emu_begin_bank_packed_idx(&self, bank: usize, bufs: &MeshEmuBuffers) {
+        let Some(ref pp) = bufs.pingpong else {
+            return;
+        };
+        let b = bank & 1;
+        let sbit = 1u16 << b;
+        let pbit = 1u8 << (b + 2);
+        let bank_srv = (self.emu_in_srv.load(Ordering::Relaxed) & sbit) != 0;
+        let pmeta_ind = (self.emu_meta_indirect.load(Ordering::Relaxed) & pbit) != 0;
+        let mut barriers = Vec::with_capacity(2);
+        if bank_srv {
+            barriers.push(transition(
+                &pp.banks[b].0,
+                emu_read_state(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
+        if pmeta_ind {
+            barriers.push(transition(
+                &pp.packed_metas[b].0,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
+        if !barriers.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            self.note_timing(|| "emubank_begin barrier".to_owned());
+            // SAFETY: open list with live Ping-Pong bank/packed_meta resources.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+            if bank_srv {
+                self.emu_in_srv.fetch_and(!sbit, Ordering::Relaxed);
+            }
+            if pmeta_ind {
+                self.emu_meta_indirect.fetch_and(!pbit, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Transitions one Ping-Pong bank (`bank` in `0..2`) from `UNORDERED_ACCESS`
+    /// to `emu_read_state()` and its paired `packed_metas[bank]` from
+    /// `UNORDERED_ACCESS` to `INDIRECT_ARGUMENT` in one `ResourceBarrier`.
+    pub(crate) fn emu_bank_to_srv_packed_idx(&self, bank: usize, bufs: &MeshEmuBuffers) {
+        let Some(ref pp) = bufs.pingpong else {
+            return;
+        };
+        let b = bank & 1;
+        let sbit = 1u16 << b;
+        let pbit = 1u8 << (b + 2);
+        let need_bank = (self.emu_in_srv.load(Ordering::Relaxed) & sbit) == 0;
+        let need_pmeta = (self.emu_meta_indirect.load(Ordering::Relaxed) & pbit) == 0;
+        if !need_bank && !need_pmeta {
+            return;
+        }
+        let mut barriers = Vec::with_capacity(2);
+        if need_bank {
+            barriers.push(transition(
+                &pp.banks[b].0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                emu_read_state(),
+            ));
+        }
+        if need_pmeta {
+            barriers.push(transition(
+                &pp.packed_metas[b].0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+        }
+        #[cfg(feature = "diagnostics")]
+        self.note_timing(|| "emubank_srv barrier".to_owned());
+        // SAFETY: open list with live Ping-Pong bank/packed_meta resources.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+        if need_bank {
+            self.emu_in_srv.fetch_or(sbit, Ordering::Relaxed);
+        }
+        if need_pmeta {
+            self.emu_meta_indirect.fetch_or(pbit, Ordering::Relaxed);
+        }
+    }
+
+    /// Prepares the legacy separate-slot mesh emulation ring at the start of a
+    /// batched wave.
+    pub(crate) fn emu_begin_batch(&self, compact_slots: usize, bufs: &MeshEmuBuffers) {
+        let cur = self.emu_in_srv.load(Ordering::Relaxed);
+        let meta_ind = (self.emu_meta_indirect.load(Ordering::Relaxed) & 1) != 0;
+        if compact_slots == 0 {
+            let mut barriers = Vec::with_capacity(cur.count_ones() as usize + usize::from(meta_ind));
+            for (i, (buf, _)) in bufs.slots.iter().enumerate() {
+                if cur & (1u16 << i) != 0 {
+                    barriers.push(transition(
+                        buf,
+                        emu_read_state(),
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                }
+            }
+            if meta_ind {
+                barriers.push(transition(
+                    &bufs.meta_buf,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+            if !barriers.is_empty() {
+                // SAFETY: open list with live DEFAULT-heap mesh emulation buffers.
+                unsafe { self.list.ResourceBarrier(&barriers) };
+                self.emu_in_srv.store(0, Ordering::Relaxed);
+                self.emu_meta_indirect.fetch_and(!1u8, Ordering::Relaxed);
+            }
+            return;
+        }
+        let mut barriers = Vec::with_capacity(cur.count_ones() as usize + 1);
+        for (i, (buf, _)) in bufs.slots.iter().enumerate() {
+            if cur & (1u16 << i) != 0 {
+                barriers.push(transition(
+                    buf,
+                    emu_read_state(),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+        }
+        let meta_before = if meta_ind {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        };
+        barriers.push(transition(
+            &bufs.meta_buf,
+            meta_before,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        ));
+        let copy_bytes = ((compact_slots as u64) * EMU_META_STRIDE).min(bufs.meta_bytes);
+        // SAFETY: open list with live DEFAULT `meta_buf` and UPLOAD `meta_init_buf`.
+        unsafe {
+            self.list.ResourceBarrier(&barriers);
+            self.list
+                .CopyBufferRegion(&bufs.meta_buf, 0, &bufs.meta_init_buf, 0, copy_bytes);
+            self.list.ResourceBarrier(&[transition(
+                &bufs.meta_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        self.emu_in_srv.store(0, Ordering::Relaxed);
+        self.emu_meta_indirect.fetch_and(!1u8, Ordering::Relaxed);
+        self.keep(&bufs.meta_init_buf);
+        self.keep(&bufs.meta_buf);
+    }
+
+    /// Transitions all slots set in `mask` that are still in `UNORDERED_ACCESS`
+    /// to `emu_read_state()` (and optionally `meta_buf` to `INDIRECT_ARGUMENT`)
+    /// in a single batched `ResourceBarrier`.
+    pub(crate) fn emu_slots_to_srv_batch(
+        &self,
+        mask: u16,
+        meta_to_indirect: bool,
+        bufs: &MeshEmuBuffers,
+    ) {
+        let cur = self.emu_in_srv.load(Ordering::Relaxed);
+        let need = mask & !cur;
+        let need_meta =
+            meta_to_indirect && (self.emu_meta_indirect.load(Ordering::Relaxed) & 1) == 0;
+        if need == 0 && !need_meta {
+            return;
+        }
+        let mut barriers = Vec::with_capacity(need.count_ones() as usize + usize::from(need_meta));
         for (i, (buf, _)) in bufs.slots.iter().enumerate() {
             if need & (1u16 << i) != 0 {
                 barriers.push(transition(
@@ -8979,15 +9827,27 @@ impl HostList {
                 ));
             }
         }
+        if need_meta {
+            barriers.push(transition(
+                &bufs.meta_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+        }
         if !barriers.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            self.note_timing(|| "emubank_srv barrier".to_owned());
             // SAFETY: open list with live DEFAULT-heap mesh emulation buffers.
             unsafe { self.list.ResourceBarrier(&barriers) };
             self.emu_in_srv.store(cur | need, Ordering::Relaxed);
+            if need_meta {
+                self.emu_meta_indirect.fetch_or(1u8, Ordering::Relaxed);
+            }
         }
     }
 
     /// Transitions all slots set in `mask` that are currently in
-    /// `NON_PIXEL_SHADER_RESOURCE` back to `UNORDERED_ACCESS` in a single
+    /// `emu_read_state()` back to `UNORDERED_ACCESS` in a single
     /// batched `ResourceBarrier`.
     pub(crate) fn emu_slots_to_uav_batch(&self, mask: u16, bufs: &MeshEmuBuffers) {
         let cur = self.emu_in_srv.load(Ordering::Relaxed);
@@ -9012,14 +9872,51 @@ impl HostList {
         }
     }
 
-    /// Restores any mesh emulation ring slots left in `NON_PIXEL_SHADER_RESOURCE`
-    /// back to `UNORDERED_ACCESS` before closing the command list, preserving
-    /// the cross-list invariant that every slot begins and ends in UAV state.
+    /// Restores any mesh emulation ring slots / Ping-Pong banks left in
+    /// `emu_read_state()` and meta buffers left in `INDIRECT_ARGUMENT` back to
+    /// `UNORDERED_ACCESS` before closing the command list.
     pub(crate) fn emu_slots_restore(&self) {
-        if self.emu_in_srv.load(Ordering::Relaxed) != 0
+        let srv = self.emu_in_srv.load(Ordering::Relaxed);
+        let meta = self.emu_meta_indirect.load(Ordering::Relaxed);
+        if (srv != 0 || meta != 0)
             && let Some(bufs) = host().and_then(|h| h.mesh_emu_buffers())
         {
-            self.emu_slots_to_uav_batch(u16::MAX, bufs);
+            if let Some(ref pp) = bufs.pingpong {
+                let mut barriers = Vec::with_capacity(6);
+                for b in 0..2usize {
+                    if srv & (1u16 << b) != 0 {
+                        barriers.push(transition(
+                            &pp.banks[b].0,
+                            emu_read_state(),
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ));
+                    }
+                    if meta & (1u8 << b) != 0 {
+                        barriers.push(transition(
+                            &pp.metas[b].0,
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ));
+                    }
+                    if meta & (1u8 << (b + 2)) != 0 {
+                        barriers.push(transition(
+                            &pp.packed_metas[b].0,
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ));
+                    }
+                }
+                if !barriers.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    self.note_timing(|| "epilogue_emu restore".to_owned());
+                    // SAFETY: open list restoring Ping-Pong banks & metas to UAV before close.
+                    unsafe { self.list.ResourceBarrier(&barriers) };
+                }
+                self.emu_in_srv.store(0, Ordering::Relaxed);
+                self.emu_meta_indirect.store(0, Ordering::Relaxed);
+            } else {
+                self.emu_begin_batch(0, bufs);
+            }
         }
     }
 
@@ -9118,6 +10015,8 @@ impl HostList {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         #[cfg(feature = "diagnostics")]
+        self.note_timing(|| "list_prelude setup".to_owned());
+        #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
@@ -9169,17 +10068,17 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.emu_in_srv.store(0, Ordering::Relaxed);
-        // Release every wave-scratch chunk: its buffers are card memory that
-        // must not accumulate on a 2 GB VRAM card (hundreds of chunks x up to
-        // 8 MiB each = E_OUTOFMEMORY burst, #156). Chunks are re-allocated on
-        // demand after the reset; keeping them across resets is false economy.
         self.wave.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.emu_meta_indirect.store(0, Ordering::Relaxed);
+        self.vrs_rate.store(0, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
         self.work_dirty.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.emu_hist_compact.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -9223,6 +10122,26 @@ impl HostList {
     pub(crate) fn clear_gpu_dirty(&self) {
         self.uav_dirty.store(false, Ordering::Relaxed);
         self.work_dirty.store(false, Ordering::Relaxed);
+    }
+
+    /// Sets Tier-1 hardware Variable Rate Shading on this list when the host
+    /// adapter supports `D3D12_VARIABLE_SHADING_RATE_TIER_1` or higher.
+    /// Zero-cost no-op on GPUs without HW VRS (Polaris, Pascal) or when
+    /// `rate` is already bound on this list.
+    /// CREDITS: xSavunBeyHD/Nextena commit 4ad8d05 (GPL-3).
+    pub(crate) fn set_vrs_rate(&self, rate: D3D12_SHADING_RATE) {
+        if host_vrs_tier() == 0 {
+            return;
+        }
+        let encoded = rate.0 as u8;
+        if self.vrs_rate.load(Ordering::Relaxed) == encoded {
+            return;
+        }
+        if let Ok(list5) = self.list.cast::<ID3D12GraphicsCommandList5>() {
+            // SAFETY: open command list on a Tier 1+ VRS device; combiners null for Tier 1.
+            unsafe { list5.RSSetShadingRate(rate, None) };
+            self.vrs_rate.store(encoded, Ordering::Relaxed);
+        }
     }
 
     /// Whether a shader/UAV write may need ordering.
@@ -9420,6 +10339,8 @@ impl HostList {
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
+        #[cfg(feature = "diagnostics")]
+        self.note_timing(|| "twin_plane pass".to_owned());
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture);
@@ -9443,6 +10364,8 @@ impl HostList {
         } else {
             (&twin.colour, depth)
         };
+        #[cfg(feature = "diagnostics")]
+        self.note_timing(|| "twin_copy depth".to_owned());
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
         record_twin_copy(&self.list, &depth.texture, twin, colour);
@@ -9486,9 +10409,22 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        if !crate::texback::wanted(resource) {
-            return;
+        if crate::texback::wanted(resource) {
+            self.register_texture_back(resource);
         }
+    }
+
+    /// A draw or clear writes title render target `resource`: if it is the
+    /// phone camera's photo target ([`crate::texback::render_target_wanted`]),
+    /// the list copies it when it closes. The title's CPU encodes the photo
+    /// from that texture's title memory.
+    pub(crate) fn render_target_written(&self, resource: crate::object::This) {
+        if crate::texback::render_target_wanted(resource) {
+            self.register_texture_back(resource);
+        }
+    }
+
+    fn register_texture_back(&self, resource: crate::object::This) {
         let mut deferred = self.deferred();
         if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
             && let Some(target) = crate::texback::Target::new(resource)
@@ -9497,11 +10433,15 @@ impl HostList {
         }
     }
 
-    /// Before the list closes: the textures its shaders wrote that are copied
-    /// back go into read-back buffers ([`crate::texback::record`]).
+    /// Before the list closes: the textures it wrote that are copied back go
+    /// into read-back buffers ([`crate::texback::record`]).
     fn textures_back(&self) {
         const COPY_SOURCE: u32 = 0x800;
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
+        if !wanted.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            self.note_timing(|| "epilogue_texback copy".to_owned());
+        }
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
             if let Some(back) = crate::texback::record(&self.list, target) {
@@ -9763,6 +10703,152 @@ impl HostList {
         self.note(what, None);
     }
 
+    /// Notes an internal/auxiliary GPU command ONLY when `VICTORY_GPU_TIMING=1`
+    /// is active (diagnostics builds). Zero overhead in normal DRED runs.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_timing(&self, what: impl FnOnce() -> String) {
+        if timing() {
+            self.note(what, None);
+        }
+    }
+
+    /// One-frame GPU readback of `(clamped_gx, index_count)` for every indirect
+    /// emulated mesh draw in a batch (`VICTORY_EMU_HISTOGRAM=1`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn emu_hist_record(
+        &self,
+        meta_res: &ID3D12Resource,
+        any_compact: bool,
+        entries: &[(&ID3D12Resource, u64, Option<u64>)],
+    ) {
+        const MAX_ENTRIES: usize = 2048;
+        let Some(rb) = self
+            .emu_hist
+            .get_or_init(|| {
+                let device = &host()?.device;
+                let readback = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_READBACK,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: (MAX_ENTRIES * 8) as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut buf: Option<ID3D12Resource> = None;
+                // SAFETY: plain readback buffer creation.
+                unsafe {
+                    device
+                        .CreateCommittedResource(
+                            &readback,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut buf,
+                        )
+                        .ok()?;
+                }
+                buf
+            })
+            .as_ref()
+        else {
+            return;
+        };
+        let mut flags = self.emu_hist_compact.lock().unwrap_or_else(|e| e.into_inner());
+        let base = flags.len();
+        let take = entries.len().min(MAX_ENTRIES.saturating_sub(base));
+        if take == 0 {
+            return;
+        }
+        let mut to_copy = Vec::with_capacity(8);
+        let mut to_ind = Vec::with_capacity(8);
+        let mut seen = Vec::with_capacity(8);
+        if any_compact {
+            let raw = meta_res.as_raw() as usize;
+            seen.push(raw);
+            to_copy.push(transition(
+                meta_res,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ));
+            to_ind.push(transition(
+                meta_res,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+        }
+        for &(bounded, _, _) in &entries[..take] {
+            let raw = bounded.as_raw() as usize;
+            if !seen.contains(&raw) {
+                seen.push(raw);
+                to_copy.push(transition(
+                    bounded,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+                to_ind.push(transition(
+                    bounded,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ));
+            }
+        }
+        // SAFETY: open list, live buffers in INDIRECT_ARGUMENT, readback buffer in COPY_DEST.
+        unsafe {
+            self.list.ResourceBarrier(&to_copy);
+            for (k, &(bounded, gx_off, meta_off)) in entries[..take].iter().enumerate() {
+                let dst_off = ((base + k) * 8) as u64;
+                self.list.CopyBufferRegion(rb, dst_off, bounded, gx_off, 4);
+                if let Some(m_off) = meta_off {
+                    self.list.CopyBufferRegion(rb, dst_off + 4, meta_res, m_off, 4);
+                    flags.push(true);
+                } else {
+                    flags.push(false);
+                }
+            }
+            self.list.ResourceBarrier(&to_ind);
+        }
+    }
+
+    /// Reads back any recorded `emu_hist` entries after this list finishes on the GPU.
+    #[cfg(feature = "diagnostics")]
+    fn emu_hist_readback(&self) {
+        let flags = {
+            let mut g = self.emu_hist_compact.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *g)
+        };
+        let Some(rb) = self.emu_hist.get().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        let n = flags.len();
+        let range = D3D12_RANGE { Begin: 0, End: n * 8 };
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: finished list readback buffer.
+        let pairs: Vec<(u32, Option<u32>)> = unsafe {
+            if rb.Map(0, Some(&range), Some(&mut ptr)).is_err() {
+                return;
+            }
+            let raw = std::slice::from_raw_parts(ptr.cast::<[u32; 2]>(), n);
+            let out: Vec<(u32, Option<u32>)> = raw
+                .iter()
+                .zip(flags)
+                .map(|(&[gx, idx], compact)| (gx, compact.then_some(idx)))
+                .collect();
+            rb.Unmap(0, None);
+            out
+        };
+        EMU_HIST_ACC.lock().unwrap_or_else(|e| e.into_inner()).extend(pairs);
+    }
+
     /// As [`HostList::note_op`], for a copy that reads the host GPU range
     /// `(address, bytes)`: the report places the faulting address in it.
     #[cfg(feature = "diagnostics")]
@@ -9779,9 +10865,13 @@ impl HostList {
         {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-            if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
-                // SAFETY: an open list and our query heap.
-                unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+            if let Some((heap, _)) = self.stamps() {
+                if at < STAMPS - 1 {
+                    // SAFETY: an open list and our query heap.
+                    unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+                } else if at == STAMPS - 1 {
+                    tracing::warn!(stamps = STAMPS, "host list hit timestamp query cap; trailing commands unattributed");
+                }
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
@@ -10101,10 +11191,15 @@ impl HostList {
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
                 MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
+                let (refused, biggest, packed_ovf) = (
+                    words.add(3).read_volatile(),
+                    words.add(4).read_volatile(),
+                    words.add(5).read_volatile(),
+                );
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                BUDGET_NOTES[2].fetch_add(u64::from(packed_ovf), Ordering::Relaxed);
+                for k in 0..6 {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -10116,6 +11211,15 @@ impl HostList {
         }
         // SAFETY: a live buffer.
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+    }
+
+    /// The host `ID3D12Resource` backing `self.budget()` (after `budget()` has
+    /// initialized it), for targeted per-resource UAV barriers.
+    pub(crate) fn budget_resource(&self) -> Option<ID3D12Resource> {
+        if let Some(card) = self.card_budget.get().and_then(|c| c.as_ref()) {
+            return Some(card.clone());
+        }
+        self.budget.get().and_then(|b| b.as_ref()).map(|(b, _)| b.clone())
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -10139,7 +11243,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16, 20].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -10180,7 +11284,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 20);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -10255,6 +11359,8 @@ impl HostList {
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
             .collect();
         if !barriers.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            self.note_timing(|| "epilogue_common barrier".to_owned());
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
             unsafe { self.list.ResourceBarrier(&barriers) };
@@ -10280,6 +11386,8 @@ impl HostList {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             D3D12_RESOURCE_STATE_COMMON,
         );
+        #[cfg(feature = "diagnostics")]
+        self.note_timing(|| "epilogue_common barrier".to_owned());
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -10396,6 +11504,32 @@ impl HostList {
         push_one!(cs_root);
         push_one!(disp_sig);
         push_one!(draw_sig);
+    }
+
+    pub(crate) fn keep_emu_mesh_direct(
+        &self,
+        out_buf: &ID3D12Resource,
+        meta_buf: &ID3D12Resource,
+        cs_pso: &ID3D12PipelineState,
+        cs_root: &ID3D12RootSignature,
+        draw_sig: Option<&ID3D12CommandSignature>,
+    ) {
+        let dedup = crate::live_off!(crate::switch::LiveFlag::KeepDedup, "VICTORY_KEEP_DEDUP");
+        let mut deferred = self.deferred();
+        macro_rules! push_one {
+            ($obj:expr) => {
+                if !dedup || deferred.kept_seen.insert($obj.as_raw() as usize) {
+                    deferred.kept.push($obj.clone().into());
+                }
+            };
+        }
+        push_one!(out_buf);
+        push_one!(meta_buf);
+        push_one!(cs_pso);
+        push_one!(cs_root);
+        if let Some(sig) = draw_sig {
+            push_one!(sig);
+        }
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -12524,7 +13658,12 @@ impl Host {
             made = create(&mut buffer);
         }
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    set_residency_priority(&self.device, b, D3D12_RESIDENCY_PRIORITY_LOW);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -12582,13 +13721,40 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let b = buffer?;
+                set_residency_priority(&self.device, &b, D3D12_RESIDENCY_PRIORITY_LOW);
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
         }
+    }
+}
+
+/// Applies tiered WDDM residency priority via `ID3D12Device1::SetResidencyPriority`
+/// when live `@residency_priority=1` (startup default `VICTORY_RESIDENCY_PRIORITY`,
+/// default OFF). Zero-cost no-op when OFF or on devices without `ID3D12Device1`.
+/// CREDITS: TrustNo1/Darner commit 1712fee / larpcity/larp commit 6308c71 (GPL-3).
+pub(crate) fn set_residency_priority(
+    device: &ID3D12Device,
+    resource: &ID3D12Resource,
+    priority: D3D12_RESIDENCY_PRIORITY,
+) {
+    if !crate::live_off!(
+        crate::switch::LiveFlag::ResidencyPriority,
+        "VICTORY_RESIDENCY_PRIORITY"
+    ) {
+        return;
+    }
+    if let (Ok(dev1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) {
+        let objects = [Some(pageable)];
+        let priorities = [priority];
+        // SAFETY: live device1 and pageable resource; count is 1.
+        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
     }
 }
 
@@ -12605,6 +13771,42 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const BUFFERS: u32 = 2;
+
+/// Whether the direct swap chain uses `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` +
+/// `DXGI_PRESENT_ALLOW_TEARING` (ported from `larp-gpu/src/host.rs`): presents
+/// at interval 0 reach the screen without waiting for the fixed refresh grid,
+/// enabling FreeSync/VRR and avoiding 60 Hz judder (`VICTORY_PRESENT_TEARING=0`
+/// disables). Set once when the direct swap chain is created.
+static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn present_tearing_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_PRESENT_TEARING")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
+    if TEARING.load(Ordering::Relaxed) {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
+
+fn present_flags() -> DXGI_PRESENT {
+    if TEARING.load(Ordering::Relaxed) {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    }
+}
 
 enum PresentOutput {
     Direct(IDXGISwapChain3),
@@ -12633,6 +13835,8 @@ struct Presenter {
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
+    /// Fallback single-plane UI overlay painter (`@ui_plane_fallback`).
+    overlay_blit: Option<crate::compose::OverlayBlit>,
     panel: panel::Panel,
 }
 
@@ -12697,6 +13901,10 @@ struct Meter {
     /// between two presents since the last title.
     prev_present: std::time::Instant,
     worst_gap_ms: f64,
+    /// Inter-present intervals (µs) accumulated for the 5 s frame-pacing line
+    /// (ported from `larp-gpu/src/host.rs` `Meter::intervals_line`).
+    presented: Option<std::time::Instant>,
+    intervals: Vec<u32>,
     /// The caption the window had, once read.
     #[allow(dead_code)]
     caption: Option<Vec<u16>>,
@@ -12736,6 +13944,8 @@ impl Meter {
             snap_epoch: 0,
             prev_present: now,
             worst_gap_ms: 0.0,
+            presented: None,
+            intervals: Vec::new(),
             caption: None,
         }
     }
@@ -12825,12 +14035,16 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
+            emu_hist_on_present();
         }
         {
             let now = std::time::Instant::now();
             let gap = now.duration_since(self.prev_present).as_secs_f64() * 1000.0;
             self.prev_present = now;
             self.worst_gap_ms = self.worst_gap_ms.max(gap);
+            if let Some(before) = self.presented.replace(now) {
+                self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            }
         }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -12841,11 +14055,14 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        #[cfg(feature = "diagnostics")]
+        emu_hist_note_draws(draws);
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // What the game is doing, for the window title (read before the
         // lines' thread takes the counters).
         let state = title_state(
-            crate::pipeline::making(),
+            // Only what draws wait on, not the background guesses.
+            crate::pipeline::wanted(),
             std::mem::take(&mut self.worst_gap_ms),
             ms,
             PREPARING[3].load(Ordering::Relaxed) as f64 / 1e6 / frames,
@@ -12856,9 +14073,12 @@ impl Meter {
         // 3 ms each second there (run ask-1), and 30 ms each 5 s (lane2-0).
         // Their counters are taken there, a moment after the frames counted.
         let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
-        if five {
+        let mut intervals = if five {
             self.logged = std::time::Instant::now();
-        }
+            std::mem::take(&mut self.intervals)
+        } else {
+            Vec::new()
+        };
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
         meter_lines(move || {
@@ -12882,8 +14102,9 @@ impl Meter {
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
+            let packed_ovf = BUDGET_NOTES[2].swap(0, Ordering::Relaxed) as f64 / frames;
             tracing::info!(
-                "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
+                "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22); packed_overflow {packed_ovf:.2}/frame"
             );
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
@@ -12960,6 +14181,60 @@ impl Meter {
             if !five {
                 return;
             }
+                if intervals.len() >= 2 {
+                    let over_100ms = intervals.iter().filter(|&&us| us > 100_000).count();
+                    let mut steps: Vec<u32> = intervals.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+                    intervals.sort_unstable();
+                    steps.sort_unstable();
+                    let at = |sorted: &[u32], share: f64| {
+                        f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
+                    };
+                    tracing::info!(
+                        "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th {:.1}, longest {:.1} (over 100 ms: {}); change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                        intervals.len(),
+                        at(&intervals, 0.0),
+                        at(&intervals, 0.5),
+                        at(&intervals, 0.95),
+                        at(&intervals, 0.99),
+                        at(&intervals, 1.0),
+                        over_100ms,
+                        at(&steps, 0.5),
+                        at(&steps, 0.95),
+                        at(&steps, 1.0),
+                    );
+                }
+                let five_frames = intervals.len().max(1) as f64;
+                let [
+                    tg, tt, tu, gu,
+                    r_global, r_nohost, r_twinalias, r_layout,
+                    r_buf_off, r_buf_noshadow,
+                    bg, bu, b_ro, b_war,
+                ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(|i| {
+                    crate::list::TEX_BARRIER_STATS[i].swap(0, Ordering::Relaxed)
+                });
+                if tg > 0 || gu > 0 {
+                    tracing::info!(
+                        "enhanced barriers per frame (TEX_TARGETED={}, BUF_TARGETED={}): \
+                         {:.0} targeted ({:.0} trans, {:.0} tex-uav, {:.0} buf-grp [{:.0} buf-uav, {:.0} ro-skip, {:.0} war]), \
+                         {:.0} global-uav [fallback: buf_off={:.0} global={:.0} buf_no_shadow={:.0} no_host={:.0} twin_alias={:.0} layout_cap={:.0}]",
+                        u8::from(crate::list::tex_barrier_targeted_on()),
+                        crate::list::buf_barrier_targeted_mode(),
+                        tg as f64 / five_frames,
+                        tt as f64 / five_frames,
+                        tu as f64 / five_frames,
+                        bg as f64 / five_frames,
+                        bu as f64 / five_frames,
+                        b_ro as f64 / five_frames,
+                        b_war as f64 / five_frames,
+                        gu as f64 / five_frames,
+                        r_buf_off as f64 / five_frames,
+                        r_global as f64 / five_frames,
+                        r_buf_noshadow as f64 / five_frames,
+                        r_nohost as f64 / five_frames,
+                        r_twinalias as f64 / five_frames,
+                        r_layout as f64 / five_frames,
+                    );
+                }
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -13208,18 +14483,53 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        self.present_planes_inner(texture, state, overlay, frame, true)
+    }
+
+    fn present_planes_inner(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+        allow_primary: bool,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let planes = overlay.and_then(|(over, over_state)| {
-            // SAFETY: a live overlay resource.
-            let over_desc = unsafe { over.GetDesc() };
-            Some((
-                over,
-                D3D12_RESOURCE_STATES(over_state as i32),
-                crate::compose::view(&desc)?,
-                crate::compose::view(&over_desc)?,
-            ))
-        });
+        let fallback_on = crate::compose::ui_plane_fallback_on();
+        let over_desc = overlay.map(|(over, _)| unsafe { over.GetDesc() });
+        let planes = if allow_primary {
+            overlay.and_then(|(over, over_state)| {
+                let od = over_desc.as_ref()?;
+                Some((
+                    over,
+                    D3D12_RESOURCE_STATES(over_state as i32),
+                    crate::compose::view(&desc)?,
+                    crate::compose::view(od)?,
+                ))
+            })
+        } else {
+            None
+        };
+        if allow_primary && overlay.is_some() && planes.is_none() {
+            static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = WARNED.fetch_add(1, Ordering::Relaxed);
+            if n < 8 || n % 600 == 0 {
+                let od = over_desc.as_ref().unwrap();
+                tracing::warn!(
+                    frame,
+                    base_format = desc.Format.0,
+                    base_flags = desc.Flags.0,
+                    base_size = ?(desc.Width, desc.Height),
+                    over_format = od.Format.0,
+                    over_flags = od.Flags.0,
+                    over_size = ?(od.Width, od.Height),
+                    fallback = fallback_on,
+                    "two-plane compose view rejected; {}",
+                    if fallback_on { "using direct UI overlay fallback" } else { "dropping overlay plane" }
+                );
+            }
+        }
         let format = if planes.is_some() {
             DXGI_FORMAT_R8G8B8A8_UNORM
         } else {
@@ -13273,6 +14583,7 @@ impl Host {
                             p.output = out;
                             if p.format != format {
                                 p.composer = None;
+                                p.overlay_blit = None;
                             }
                             (p.width, p.height, p.format) = (width, height, format);
                         }
@@ -13303,9 +14614,14 @@ impl Host {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
+                    if fallback_on {
+                        tracing::warn!(error = %e, "two-plane composer not made; falling back to direct UI overlay draw");
+                        drop(presenter);
+                        return self.present_planes_inner(texture, state_u32, overlay, frame, false);
+                    }
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes_inner(texture, state_u32, None, frame, false);
                 }
             }
         }
@@ -13314,7 +14630,7 @@ impl Host {
             settle_now(WHY_SYNC);
             let resized = match &mut p.output {
                 PresentOutput::Direct(sc) => unsafe {
-                    sc.ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    sc.ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
                         .map_err(|e| format!("{e}"))
                 },
                 PresentOutput::IgpuFg(fg) => fg.resize(self, width, height, format).map_err(|e| format!("{e}")),
@@ -13325,6 +14641,7 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.overlay_blit = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
@@ -13346,9 +14663,14 @@ impl Host {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
+                    if fallback_on {
+                        tracing::warn!(error = %e, "two-plane composer not made after resize; falling back to direct UI overlay draw");
+                        drop(presenter);
+                        return self.present_planes_inner(texture, state_u32, overlay, frame, false);
+                    }
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes_inner(texture, state_u32, None, frame, false);
                 }
             }
         }
@@ -13416,8 +14738,12 @@ impl Host {
                         copy.close();
                         drop(back);
                         drop(presenter);
+                        if fallback_on {
+                            tracing::warn!(%err, "could not record display composite; falling back to direct UI overlay draw");
+                            return self.present_planes_inner(texture, state_u32, overlay, frame, false);
+                        }
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes_inner(texture, state_u32, None, frame, false);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -13462,6 +14788,89 @@ impl Host {
                 ));
                 list.ResourceBarrier(&pre);
                 list.CopyResource(&back, texture);
+                if fallback_on
+                    && let Some((over, over_state_u32)) = overlay
+                    && let Some(od) = over_desc.as_ref()
+                {
+                    if let Some((srv_fmt, needs_copy)) = crate::compose::view_fallback(od) {
+                        if p.overlay_blit.is_none() {
+                            match crate::compose::OverlayBlit::new(self, format) {
+                                Ok(b) => p.overlay_blit = Some(b),
+                                Err(err) => {
+                                    static ERR_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    let n = ERR_WARN.fetch_add(1, Ordering::Relaxed);
+                                    if n < 4 || n % 600 == 0 {
+                                        tracing::warn!(%err, format = format.0, "UI overlay fallback painter not made");
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(blit) = p.overlay_blit.as_mut() {
+                            copy.keep(over);
+                            list.ResourceBarrier(&[transition(
+                                &back,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            )]);
+                            let compose_slot = slot.map_or(0, |i| i + 1);
+                            match blit.record(
+                                self,
+                                compose_slot,
+                                list,
+                                over,
+                                od,
+                                D3D12_RESOURCE_STATES(over_state_u32 as i32),
+                                srv_fmt,
+                                needs_copy,
+                                &back,
+                                (width, height),
+                            ) {
+                                Ok(scratch) => {
+                                    if let Some(ref s) = scratch {
+                                        copy.keep(s);
+                                    }
+                                    static FB_ONCE: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    if !FB_ONCE.swap(true, Ordering::Relaxed) {
+                                        tracing::warn!(
+                                            frame,
+                                            width,
+                                            height,
+                                            over_format = od.Format.0,
+                                            needs_copy,
+                                            "UI plane fallback active: drawing overlay directly onto scene"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    static REC_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    let n = REC_WARN.fetch_add(1, Ordering::Relaxed);
+                                    if n < 4 || n % 600 == 0 {
+                                        tracing::warn!(%err, "UI overlay fallback record failed");
+                                    }
+                                }
+                            }
+                            list.ResourceBarrier(&[transition(
+                                &back,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                        }
+                    } else {
+                        static UNSUP_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = UNSUP_WARN.fetch_add(1, Ordering::Relaxed);
+                        if n < 4 || n % 600 == 0 {
+                            tracing::warn!(
+                                frame,
+                                over_format = od.Format.0,
+                                over_flags = od.Flags.0,
+                                over_dim = od.Dimension.0,
+                                over_samples = od.SampleDesc.Count,
+                                "UI overlay fallback cannot sample overlay plane"
+                            );
+                        }
+                    }
+                }
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
@@ -13603,7 +15012,7 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             let pp_pr = crate::prep_parts::start();
             let status = match &p.output {
-                PresentOutput::Direct(sc) if !handed => sc.Present(0, DXGI_PRESENT(0)),
+                PresentOutput::Direct(sc) if !handed => sc.Present(0, present_flags()),
                 PresentOutput::Direct(_) => windows::Win32::Foundation::S_OK,
                 PresentOutput::IgpuFg(fg) => {
                     fg.pace_frame();
@@ -13641,6 +15050,28 @@ impl Host {
         // SAFETY: plain DXGI swap-chain creation for our window on the primary queue.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing_ok = if present_tearing_wanted() {
+                let mut tearing = windows::core::BOOL(0);
+                let asked = factory.cast::<IDXGIFactory5>().and_then(|f| {
+                    f.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        std::ptr::from_mut(&mut tearing).cast(),
+                        std::mem::size_of::<windows::core::BOOL>() as u32,
+                    )
+                });
+                asked.is_ok() && tearing.as_bool()
+            } else {
+                false
+            };
+            TEARING.store(tearing_ok, Ordering::Relaxed);
+            static TEARING_LOG: std::sync::Once = std::sync::Once::new();
+            TEARING_LOG.call_once(|| {
+                tracing::info!(
+                    tearing = tearing_ok,
+                    wanted = present_tearing_wanted(),
+                    "swap chain: present tearing mode (VICTORY_PRESENT_TEARING=0 disables)"
+                );
+            });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13652,6 +15083,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
             factory
@@ -13691,6 +15123,7 @@ impl Host {
             hwnd,
             meter: Meter::new(),
             composer: None,
+            overlay_blit: None,
             panel: panel::Panel::new(),
         })
     }
@@ -14041,6 +15474,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            set_residency_priority(&self.device, b, D3D12_RESIDENCY_PRIORITY_HIGH);
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
         match made {

@@ -347,6 +347,51 @@ fn a_picked_buffer_is_read_at_its_raw_twin() {
     }
 }
 
+/// A float Texture2D picked from the title's heap must not read a
+/// temporary table descriptor in the reserved range (NVIDIA capped-heap
+/// guard by Taliban). Its table UAV is intentionally in that range and
+/// must remain usable.
+#[test]
+fn nvidia_direct_title_guard_v2() {
+    let program = |at: u32| {
+        let words = [
+            0xBE86_0301, 0xBE87_0380, // s[6:7] = resource heap base
+            0xBE8C_03FF, at, // s12 = byte offset
+            0xF40C_0203, 0x1800_0000, // direct 2D descriptor
+        ];
+        [TABLE, &words, SIZES, STORE].concat()
+    };
+    let one = [[0.0; 4]; 1];
+    let title = [[0.0; 4]; 4];
+    let unrelated = [[0.0; 4]; 15];
+    let views = [
+        View::Texture(1, 1, &one),
+        View::Texture(2, 2, &title),
+        View::RawUav(2),
+        View::Texture(5, 3, &unrelated),
+        View::Texture(1, 1, &one),
+    ];
+    // Synthetic five-slot heap: title 0..2, dynamic 2..4, sentinel 4.
+    // A real 1x1 texture stands in for null so the test identifies the slot.
+    for (guard, at, expected) in [
+        (None, 96, [5, 3]),
+        (Some((2, 4)), 32, [2, 2]),
+        (Some((2, 4)), 96, [1, 1]),
+    ] {
+        super::shader::RAW_VIEWS_HERE.set(Some(0));
+        super::shader::NVIDIA_TITLE_GUARD_HERE.set(guard);
+        let result = build(&program(at), (8, 0));
+        super::shader::NVIDIA_TITLE_GUARD_HERE.set(None);
+        super::shader::RAW_VIEWS_HERE.set(None);
+        let shader = result.expect("translates and validates");
+        let results = run(&shader, &views);
+        assert!(!results.is_empty(), "no D3D12 test device available");
+        for (label, got) in results {
+            assert_eq!(got[..2], expected, "{label}: guard {guard:?}, offset {at}");
+        }
+    }
+}
+
 /// A table's buffer read as raw bytes is read at its raw twin too.
 #[test]
 fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
