@@ -80,18 +80,61 @@ pub(crate) fn read_live_mesh_batch(text: &str) {
 }
 
 /// Bytes of one emulated mesh slot: `VICTORY_MESH_SLOT_MB=<8..64>` (default
-/// 8, or 32 where there is one slot). A draw's groups past what its slot
-/// holds are dropped without a word: whole models vanish where the count of
-/// the groups a draw asks for goes over it and back (container stacks in
-/// the port, 2026-11-29: up to 1,248 asked for in a frame line, about 170 to
-/// 340 fit).
-fn mesh_slot_bytes(slots: usize) -> u64 {
+/// 32). With eight slots this reserves 256 MiB across the two Ping-Pong banks
+/// (128 MiB each), letting larger eligible draws stay on the direct-batch
+/// path instead of falling back to chunked scratch rendering.
+fn mesh_slot_bytes_for(set: Option<u64>) -> u64 {
+    set.map_or(32, |mb| mb.clamp(8, 64)) << 20
+}
+
+fn mesh_pingpong_bank_bytes(slot_bytes: u64, slot_count: usize) -> u64 {
+    (slot_bytes.saturating_mul(slot_count as u64) / 2).max(slot_bytes)
+}
+
+pub(crate) fn mesh_direct_slot_bytes(groups: u32, group_bytes: u64) -> Option<u64> {
+    u64::from(groups)
+        .checked_mul(group_bytes)?
+        .checked_add(255)
+        .map(|bytes| bytes & !255)
+}
+
+fn mesh_slot_bytes() -> u64 {
     static MB: OnceLock<Option<u64>> = OnceLock::new();
     let set = *MB.get_or_init(|| std::env::var("VICTORY_MESH_SLOT_MB").ok()?.trim().parse::<u64>().ok());
-    match set {
-        Some(mb) => mb.clamp(8, 64) << 20,
-        None if slots <= 1 => 32 << 20,
-        None => 8 << 20,
+    mesh_slot_bytes_for(set)
+}
+
+#[cfg(test)]
+mod mesh_slot_size_tests {
+    use super::{mesh_direct_slot_bytes, mesh_pingpong_bank_bytes, mesh_slot_bytes_for};
+
+    #[test]
+    fn mesh_fallback_defaults_to_32_mib() {
+        assert_eq!(mesh_slot_bytes_for(None), 32 << 20);
+        assert_eq!(mesh_slot_bytes_for(Some(8)), 8 << 20);
+        assert_eq!(mesh_slot_bytes_for(Some(64)), 64 << 20);
+        assert_eq!(mesh_slot_bytes_for(Some(1)), 8 << 20);
+        assert_eq!(mesh_slot_bytes_for(Some(128)), 64 << 20);
+    }
+
+    #[test]
+    fn mesh_pingpong_default_fits_a_large_direct_batch() {
+        const MIB: u64 = 1 << 20;
+        let old_bank = mesh_pingpong_bank_bytes(8 * MIB, 8);
+        let default_bank = mesh_pingpong_bank_bytes(mesh_slot_bytes_for(None), 8);
+        let synthetic_draw = mesh_direct_slot_bytes(1_248, 41_000).unwrap();
+
+        assert_eq!(old_bank, 32 * MIB);
+        assert_eq!(default_bank, 128 * MIB);
+        assert!(synthetic_draw > old_bank);
+        assert!(synthetic_draw <= default_bank);
+    }
+
+    #[test]
+    fn mesh_ring_sizing_handles_single_slot_and_overflow() {
+        assert_eq!(mesh_pingpong_bank_bytes(8 << 20, 1), 8 << 20);
+        assert_eq!(mesh_direct_slot_bytes(0, u64::MAX), Some(0));
+        assert_eq!(mesh_direct_slot_bytes(u32::MAX, u64::MAX), None);
     }
 }
 
@@ -6001,7 +6044,7 @@ impl Host {
         self.mesh_emu
             .get_or_init(|| {
                 let slot_count = mesh_batch_slots();
-                let out_size: u64 = mesh_slot_bytes(slot_count);
+                let out_size: u64 = mesh_slot_bytes();
                 let heap = D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_DEFAULT,
                     ..Default::default()
@@ -6142,8 +6185,7 @@ impl Host {
                     Ok(res)
                 };
                 if mesh_pingpong_on() {
-                    let total_bytes = out_size.saturating_mul(slot_count as u64);
-                    let bank_bytes = (total_bytes / 2).max(out_size);
+                    let bank_bytes = mesh_pingpong_bank_bytes(out_size, slot_count);
                     let pp_meta_bytes = (EMU_PINGPONG_LEGACY_MAX_SLOTS as u64 * EMU_META_STRIDE).max(META_SIZE);
                     // Trailing +1 slot guarantees `slot 255` at offset `255*64 + 8`
                     // with `ByteStride = 64` stays strictly within buffer bounds.

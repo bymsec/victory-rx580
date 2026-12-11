@@ -6078,9 +6078,7 @@ impl State {
         // compaction (`flags = 2`), eliminating per-draw CS<->GFX drain barriers.
         let stores = p.stages.iter().any(|stage| stage.translated().stores)
             || emu.cs_stage.translated().stores;
-        let exact_bytes = u64::from(x)
-            .checked_mul(emu.group_bytes())
-            .map(|b| (b + 255) & !255);
+        let exact_bytes = crate::host::mesh_direct_slot_bytes(x, emu.group_bytes());
         let pp_max = match crate::host::mesh_batch_live() {
             0 => crate::host::EMU_PINGPONG_LEGACY_MAX_SLOTS,
             live => live.min(crate::host::EMU_PINGPONG_LEGACY_MAX_SLOTS),
