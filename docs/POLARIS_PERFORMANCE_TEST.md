@@ -26,13 +26,73 @@ Pipeline boot warming and known compute-pipeline reuse remain in place. The
 Polaris mesh fallback and staging changes are also included in this branch.
 To collect more evidence about missing objects, enable
 `VICTORY_GRAPHICS_PSO_TRACE=1` for a short capture. It logs the first 64
-unhandled pipeline descriptions per method. Each log includes 16 64-bit
-description words and, when readable, 16 words (128 bytes) from the first
-pointed-to address; it does not dump full shader binaries. Disable it because the runtime still returns
-`E_NOTIMPL` for the unknown graphics packet until its ABI is decoded.
+unhandled pipeline descriptions per method. Slot `0x1c8` is decoded as its
+264-byte x64 descriptor and logs the root-signature, packet, metadata, and
+seven shader-stage pointer/size pairs. Slot `0x218` retains its separate
+compute-descriptor trace. To capture enough input for a later graphics-PSO
+decoder, set `VICTORY_GRAPHICS_PSO_CAPTURE_DIR` to a new folder outside the
+game install. It writes packet, metadata, and shader-code blobs for at most
+the first eight calls, with a 32 MiB aggregate limit. All reads use the
+runtime's guarded copy path. The call still returns `E_NOTIMPL`: this is
+evidence collection, not a rendering fix. Set the folder before process
+startup; capture once in a separate run, and do not enable PSO capture during
+the timing trials.
 
-Record the same route and settings for each run. Compare median and p95
-present intervals, time spent reading archives, asset arrival, and missing
-objects. The repository's synthetic tests verify byte correctness and bounded
-prefetch behavior, but a gameplay FPS or world-loading gain is not established
-until those matched runs are done.
+The DirectStorage log now records destination/list pointers, page-list hashes
+when `VICTORY_DSTORAGE_TRACE=1`, status-array indices, and the owning queue.
+That connects an archive read to its page-list batch and the title's first
+status poll. `tools/old_wolf_report.py` summarizes request queue/read latency,
+archive hot spots, page-list changes, status visibility, xmem mapping costs,
+and frame intervals from `VICTORY_TIMELINE` Chrome traces. Its parser accepts
+both the old and new tab-separated log formats.
+
+## RX 580 reader and frame-pacing comparison
+
+From the repository root, set `DXC` to your installed PC `dxc.exe` and build
+the isolated runtime. The `diagnostics` feature enables frame timelines.
+
+```powershell
+$env:DXC = 'C:\path\to\dxc.exe'
+cargo build --locked --release -j 1 -p victory --features blake3/pure,diagnostics
+```
+
+Build with the same flags for each trial. Keep the same route, resolution,
+runtime profile, and file mode; change only the worker count. Put diagnostic
+output on the SSD so logging does not compete with game assets on the HDD.
+Start a fresh runtime process for each worker count because worker settings
+are read once.
+
+```powershell
+$env:VICTORY_POLARIS_PERF = '1'
+$env:VICTORY_DSTORAGE_IO = 'handles'
+$env:VICTORY_DSTORAGE_TRACE = '1'
+$env:VICTORY_DSTORAGE_WORKERS = '1' # repeat with 2, 4, then 6
+$env:VICTORY_DSTORAGE_LOG = 'C:\ow-tests\dstorage-1.tsv'
+$env:VICTORY_TIMELINE = '60,60,C:\ow-tests\timeline-1.json'
+```
+
+After the four same-route runs, compare them with:
+
+```powershell
+python tools/old_wolf_report.py `
+  --run 1=C:\ow-tests\dstorage-1.tsv `
+  --run 2=C:\ow-tests\dstorage-2.tsv `
+  --run 4=C:\ow-tests\dstorage-4.tsv `
+  --run 6=C:\ow-tests\dstorage-6.tsv `
+  --timeline 1=C:\ow-tests\timeline-1.json `
+  --timeline 2=C:\ow-tests\timeline-2.json `
+  --timeline 4=C:\ow-tests\timeline-4.json `
+  --timeline 6=C:\ow-tests\timeline-6.json
+```
+
+Use several alternating trials if the first comparison is close; a single
+HDD traversal is sensitive to filesystem cache state. The timeline reports
+frame interval median, p95, and maximum. `VICTORY_TIMELINE` adds overhead, so
+all four runs must use the same diagnostics build and capture length.
+
+Record the same route and settings for each run. These reports measure
+runtime stages, not the time an object first becomes visible; note asset
+arrival and missing objects manually on the same route. Synthetic tests
+verify log parsing, byte correctness, and bounded prefetch behavior, but a
+gameplay FPS or world-loading gain is not established until those matched
+hardware runs are done.

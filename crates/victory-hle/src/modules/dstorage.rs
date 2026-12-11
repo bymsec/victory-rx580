@@ -782,7 +782,7 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
         if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
+            stream_log::line(format_args!("P\t{:x}\t{index}\t{at}\t{}", this as usize, stream_log::now()));
         }
     }
     done
@@ -983,11 +983,13 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 /// The streaming log (`VICTORY_DSTORAGE_LOG=<file>`): a line for every
 /// request (`R`: queue, number, file, offset, source bytes, destination
 /// bytes, options, when enqueued, submitted, started, done, result), every
-/// status entry written (`S`: array, number, when enqueued, when written),
-/// the title's first look at it after (`P`: array, when written, when
+/// status entry written (`S`: array, index, sequence, when enqueued, when
+/// written, lane), the title's first look at it after (`P`: array, index,
+/// when written, when
 /// seen), every file opened (`F`), and each second what the title's mapping
 /// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
-/// Unix epoch.
+/// Unix epoch. Request rows also include destination/list addresses and page
+/// list hashes when `VICTORY_DSTORAGE_TRACE` is enabled.
 pub(crate) mod stream_log {
     use super::*;
     use std::io::Write;
@@ -1041,7 +1043,7 @@ pub(crate) mod stream_log {
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
+            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{:x}\t{}\t{:x}\t{:x}\t{}",
             job.lane,
             job.seq,
             r.source as usize,
@@ -1052,7 +1054,12 @@ pub(crate) mod stream_log {
             ago(job.note.enqueued),
             ago(job.note.submitted),
             ago(Some(started)),
-            result.err().unwrap_or(0)
+            result.err().unwrap_or(0),
+            r.destination as usize,
+            r.page_offset,
+            job.note.at_enqueue,
+            job.note.at_submit,
+            u8::from(job.note.early),
         ));
     }
 }
@@ -1252,7 +1259,10 @@ impl Lane {
                 .next();
             if stream_log::on() {
                 let at = stream_log::now();
-                stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                stream_log::line(format_args!(
+                    "S\t{:x}\t{}\t{seq}\t{}\t{at}\t{}",
+                    status.array as usize, status.index, status.enqueued, status.lane
+                ));
                 status.written().store(at, Ordering::Relaxed);
             }
             status
@@ -1541,6 +1551,7 @@ impl Traced {
 struct Status {
     array: Array,
     index: u32,
+    lane: u64,
     /// For the log.
     enqueued: u64,
 }
@@ -1582,9 +1593,11 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         return;
     };
     entry.store(E_PENDING, Ordering::Release);
+    // SAFETY: the title passes a queue created by this module.
+    let lane = unsafe { &*this }.state.id;
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    queue(this, Command::Status(Status { array, index, lane, enqueued }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -2754,7 +2767,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, lane: 0, enqueued: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
