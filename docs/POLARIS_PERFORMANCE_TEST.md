@@ -21,6 +21,14 @@ bound retained memory. Direct settings such as `VICTORY_CPU_PROFILE=0`,
 profile caps its default DirectStorage worker count at four for HDD use; the
 default file mode is per-worker handles. Sequential archive reads now use a
 bounded read-ahead window in both single-handle and per-worker-handle modes.
+Each worker retains two archive windows in a fixed-size LRU, so interleaved
+terrain archives can reuse their own prefetched bytes without allocating a
+shared cache lock. A worker reading one archive can grow its window to 256 KiB;
+when it is actively alternating between two archives, each window stays at
+64 KiB to limit speculative HDD traffic. The cached tail shares its read
+buffer, avoiding a second copy. Periodic disk summaries report fetched,
+reused, and abandoned read-ahead bytes to show whether the access pattern
+benefits from it.
 
 Pipeline boot warming and known compute-pipeline reuse remain in place. The
 Polaris mesh fallback and staging changes are also included in this branch.
@@ -79,6 +87,10 @@ python tools/old_wolf_report.py `
   --run 2=C:\ow-tests\dstorage-2.tsv `
   --run 4=C:\ow-tests\dstorage-4.tsv `
   --run 6=C:\ow-tests\dstorage-6.tsv `
+  --runtime-log 1=C:\ow-tests\runtime-1.log `
+  --runtime-log 2=C:\ow-tests\runtime-2.log `
+  --runtime-log 4=C:\ow-tests\runtime-4.log `
+  --runtime-log 6=C:\ow-tests\runtime-6.log `
   --timeline 1=C:\ow-tests\timeline-1.json `
   --timeline 2=C:\ow-tests\timeline-2.json `
   --timeline 4=C:\ow-tests\timeline-4.json `
@@ -92,7 +104,9 @@ all four runs must use the same diagnostics build and capture length.
 
 Record the same route and settings for each run. These reports measure
 runtime stages, not the time an object first becomes visible; note asset
-arrival and missing objects manually on the same route. Synthetic tests
-verify log parsing, byte correctness, and bounded prefetch behavior, but a
-gameplay FPS or world-loading gain is not established until those matched
-hardware runs are done.
+arrival and missing objects manually on the same route. The synthetic
+interleaved-archive fixture reads the same 512 KiB in six backing reads with
+two retained windows versus eight backing reads with one window, while
+returning identical bytes. This verifies fewer read operations without extra
+bytes for that fixture; it is not an HDD latency, gameplay FPS, or world-load
+measurement. A matched hardware comparison is still needed for those results.

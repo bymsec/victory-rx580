@@ -249,6 +249,19 @@ def report_timeline(label: str, path: Path) -> tuple[float, float, float] | None
     return median, p95, maximum
 
 
+def report_runtime_log(label: str, path: Path) -> None:
+    """Show the runtime's sampled HDD and read-ahead counters."""
+    print(f"[runtime {label}] {path}")
+    samples = 0
+    with path.open("r", encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if "disk reads (VICTORY_DSTORAGE_IO=" in line or "disk read-ahead fetched " in line:
+                print(f"  {line.strip()}")
+                samples += 1
+    if not samples:
+        print("  no HDD read summaries")
+
+
 def labeled_path(value: str) -> tuple[str, Path]:
     label, separator, path = value.partition("=")
     if not separator or not label or not path:
@@ -262,12 +275,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="one DirectStorage log; use labels 1, 2, 4, 6 for worker-count trials")
     parser.add_argument("--timeline", action="append", type=labeled_path, default=[], metavar="LABEL=TRACE.json",
                         help="a VICTORY_TIMELINE Chrome trace for frame pacing comparison")
+    parser.add_argument("--runtime-log", action="append", type=labeled_path, default=[], metavar="LABEL=LOG",
+                        help="a runtime log with sampled HDD/read-ahead summaries")
     args = parser.parse_args(argv)
-    if not args.run and not args.timeline:
-        parser.error("provide at least one --run or --timeline")
+    if not args.run and not args.timeline and not args.runtime_log:
+        parser.error("provide at least one --run, --timeline, or --runtime-log")
     try:
         for label, path in args.run:
             report_run(label, path)
+        for label, path in args.runtime_log:
+            report_runtime_log(label, path)
         reference = None
         for label, path in args.timeline:
             measured = report_timeline(label, path)

@@ -400,10 +400,8 @@ impl Files {
             }
             (file, Io::One | Io::Handles) => {
                 let file = file.unwrap_or(&self.first);
-                let read = ONE_READ_AHEAD.with_borrow_mut(|ahead| {
-                    read_one_ahead(ahead, self.id, out, offset, |buffer, at| {
-                        file.seek_read(buffer, at)
-                    })
+                let read = FILE_READ_AHEAD.with_borrow_mut(|pool| {
+                    pool.read(self.id, out, offset, |buffer, at| file.seek_read(buffer, at))
                 });
                 match read {
                     Ok((bytes, stats)) => (Ok(bytes), stats),
@@ -428,6 +426,7 @@ impl Files {
 const ONE_READ_AHEAD_BYTES: usize = 256 << 10;
 const ONE_READ_AHEAD_START: usize = 64 << 10;
 const ONE_READ_AHEAD_MAX_REQUEST: usize = 1 << 20;
+const READ_AHEAD_ARCHIVES_PER_WORKER: usize = 2;
 
 #[derive(Default)]
 struct OneReadAhead {
@@ -437,8 +436,8 @@ struct OneReadAhead {
     window: usize,
     cache_at: u64,
     cache_pos: usize,
-    cache: Vec<u8>,
-    scratch: Vec<u8>,
+    cache_end: usize,
+    buffer: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -447,6 +446,7 @@ struct ReadStats {
     bytes: u64,
     prefetched: u64,
     reused: u64,
+    abandoned: u64,
 }
 
 impl ReadStats {
@@ -463,45 +463,127 @@ impl ReadStats {
 }
 
 thread_local! {
-    /// The single-handle path normally has one worker. Keeping this cache
-    /// thread-local avoids locks when a title opens several archives.
-    static ONE_READ_AHEAD: std::cell::RefCell<OneReadAhead> = std::cell::RefCell::new(OneReadAhead::default());
+    /// Keep independent bounded windows for two interleaved archives per
+    /// worker. This avoids throwing away useful HDD read-ahead when adjacent
+    /// asset streams alternate between archive files, without a shared lock.
+    static FILE_READ_AHEAD: std::cell::RefCell<ReadAheadPool> = std::cell::RefCell::new(ReadAheadPool::default());
+}
+
+#[derive(Default)]
+struct ReadAheadEntry {
+    last_used: u64,
+    ahead: OneReadAhead,
+}
+
+#[derive(Default)]
+struct ReadAheadPool {
+    entries: [ReadAheadEntry; READ_AHEAD_ARCHIVES_PER_WORKER],
+    len: usize,
+    clock: u64,
+}
+
+impl ReadAheadPool {
+    fn read(
+        &mut self,
+        file: u64,
+        out: &mut [u8],
+        offset: u64,
+        read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    ) -> std::io::Result<(usize, ReadStats)> {
+        let index = if let Some(index) = self.entries[..self.len]
+            .iter()
+            .position(|entry| entry.ahead.file == file)
+        {
+            index
+        } else if let Some(index) = self.entries[..self.len]
+            .iter()
+            .position(|entry| !entry.ahead.valid || entry.ahead.cache_pos == entry.ahead.cache_end)
+        {
+            index
+        } else if self.len < READ_AHEAD_ARCHIVES_PER_WORKER {
+            let index = self.len;
+            self.len += 1;
+            index
+        } else {
+            self.entries[..self.len]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map_or(0, |(index, _)| index)
+        };
+        self.clock = self.clock.wrapping_add(1);
+        self.entries[index].last_used = self.clock;
+        // A single active archive can safely grow its window after a proven
+        // sequential run. With two active archives, keep each window small:
+        // the HDD should not trade a few saved reads for large speculative
+        // transfers across several interleaved streams.
+        let window_limit = if self.len == 1 {
+            ONE_READ_AHEAD_BYTES
+        } else {
+            ONE_READ_AHEAD_START
+        };
+        read_one_ahead_with_limit(
+            &mut self.entries[index].ahead,
+            file,
+            out,
+            offset,
+            window_limit,
+            read,
+        )
+    }
 }
 
 /// Serves a contiguous run from one host read, holding at most one bounded
 /// tail for the next calls. `read` is supplied separately so the cache policy
 /// can be tested without a real disk or a game archive.
+#[cfg(test)]
 fn read_one_ahead(
     ahead: &mut OneReadAhead,
     file: u64,
     out: &mut [u8],
     offset: u64,
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> std::io::Result<(usize, ReadStats)> {
+    read_one_ahead_with_limit(ahead, file, out, offset, ONE_READ_AHEAD_BYTES, read)
+}
+
+fn read_one_ahead_with_limit(
+    ahead: &mut OneReadAhead,
+    file: u64,
+    out: &mut [u8],
+    offset: u64,
+    window_limit: usize,
     mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
 ) -> std::io::Result<(usize, ReadStats)> {
     if out.is_empty() {
         return Ok((0, ReadStats::default()));
     }
+    let window_limit = window_limit.max(ONE_READ_AHEAD_START);
 
     let sequential = ahead.valid && ahead.file == file && ahead.next == offset;
+    let mut abandoned = 0;
     if !sequential {
-        ahead.cache.clear();
+        abandoned = ahead.cache_end.saturating_sub(ahead.cache_pos) as u64;
         ahead.cache_pos = 0;
+        ahead.cache_end = 0;
         ahead.window = 0;
+    } else {
+        ahead.window = ahead.window.min(window_limit);
     }
 
     let mut copied = 0usize;
     let cache_at = ahead.cache_at.saturating_add(ahead.cache_pos as u64);
-    if sequential && ahead.cache_pos < ahead.cache.len() && cache_at == offset {
-        copied = out.len().min(ahead.cache.len() - ahead.cache_pos);
-        out[..copied].copy_from_slice(&ahead.cache[ahead.cache_pos..ahead.cache_pos + copied]);
+    if sequential && ahead.cache_pos < ahead.cache_end && cache_at == offset {
+        copied = out.len().min(ahead.cache_end - ahead.cache_pos);
+        out[..copied].copy_from_slice(&ahead.buffer[ahead.cache_pos..ahead.cache_pos + copied]);
         ahead.cache_pos += copied;
-        if ahead.cache_pos == ahead.cache.len() {
-            ahead.cache.clear();
+        if ahead.cache_pos == ahead.cache_end {
             ahead.cache_pos = 0;
+            ahead.cache_end = 0;
             ahead.window = if ahead.window == 0 {
-                ONE_READ_AHEAD_START
+                ONE_READ_AHEAD_START.min(window_limit)
             } else {
-                ahead.window.saturating_mul(2).min(ONE_READ_AHEAD_BYTES)
+                ahead.window.saturating_mul(2).min(window_limit)
             };
         }
     }
@@ -511,6 +593,7 @@ fn read_one_ahead(
             copied,
             ReadStats {
                 reused: copied as u64,
+                abandoned,
                 ..ReadStats::default()
             },
         ));
@@ -521,27 +604,29 @@ fn read_one_ahead(
     let look_ahead = sequential && out.len() <= ONE_READ_AHEAD_MAX_REQUEST;
     let (read_bytes, prefetched) = if look_ahead {
         let window = if ahead.window == 0 {
-            ONE_READ_AHEAD_START
+            ONE_READ_AHEAD_START.min(window_limit)
         } else {
-            ahead.window
+            ahead.window.min(window_limit)
         };
         let wanted = remaining.saturating_add(window);
-        ahead.scratch.resize(wanted, 0);
-        let n = match read(&mut ahead.scratch[..wanted], at) {
+        ahead.buffer.resize(wanted, 0);
+        let n = match read(&mut ahead.buffer[..wanted], at) {
             Ok(n) => n.min(wanted),
             Err(error) => {
                 ahead.valid = false;
-                ahead.cache.clear();
+                ahead.cache_pos = 0;
+                ahead.cache_end = 0;
                 return Err(error);
             }
         };
         let delivered = n.min(remaining);
-        out[copied..copied + delivered].copy_from_slice(&ahead.scratch[..delivered]);
-        ahead.cache.clear();
-        ahead.cache_pos = 0;
-        if n > delivered {
-            ahead.cache.extend_from_slice(&ahead.scratch[delivered..n]);
-            ahead.cache_at = at.saturating_add(delivered as u64);
+        out[copied..copied + delivered].copy_from_slice(&ahead.buffer[..delivered]);
+        ahead.cache_at = at;
+        ahead.cache_pos = delivered;
+        ahead.cache_end = n;
+        if n <= delivered {
+            ahead.cache_pos = 0;
+            ahead.cache_end = 0;
         }
         ahead.window = window;
         (n, n - delivered)
@@ -550,7 +635,8 @@ fn read_one_ahead(
             Ok(n) => n.min(remaining),
             Err(error) => {
                 ahead.valid = false;
-                ahead.cache.clear();
+                ahead.cache_pos = 0;
+                ahead.cache_end = 0;
                 return Err(error);
             }
         };
@@ -567,6 +653,7 @@ fn read_one_ahead(
             bytes: read_bytes as u64,
             prefetched: prefetched as u64,
             reused: copied as u64,
+            abandoned,
         },
     ))
 }
@@ -584,6 +671,7 @@ mod io_stats {
     static LONGEST: AtomicU64 = AtomicU64::new(0);
     static PREFETCHED: AtomicU64 = AtomicU64::new(0);
     static REUSED: AtomicU64 = AtomicU64::new(0);
+    static ABANDONED: AtomicU64 = AtomicU64::new(0);
     static SINCE: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
     const EVERY: Duration = Duration::from_secs(5);
 
@@ -597,6 +685,7 @@ mod io_stats {
         }
         PREFETCHED.fetch_add(stats.prefetched, Relaxed);
         REUSED.fetch_add(stats.reused, Relaxed);
+        ABANDONED.fetch_add(stats.abandoned, Relaxed);
         // The reader that finds 5 s gone writes the line; the others never wait for it.
         let Ok(mut since) = SINCE.try_lock() else {
             return;
@@ -613,14 +702,16 @@ mod io_stats {
         let longest = LONGEST.swap(0, Relaxed) as f64;
         let prefetched = PREFETCHED.swap(0, Relaxed) as f64;
         let reused = REUSED.swap(0, Relaxed) as f64;
+        let abandoned = ABANDONED.swap(0, Relaxed) as f64;
         if reads == 0 {
-            if prefetched == 0.0 && reused == 0.0 {
+            if prefetched == 0.0 && reused == 0.0 && abandoned == 0.0 {
                 return;
             }
             tracing::info!(
-                "disk read-ahead fetched {:.0} KB and reused {:.0} KB without a backing-read sample",
+                "disk read-ahead fetched {:.0} KB, reused {:.0} KB, and abandoned {:.0} KB without a backing-read sample",
                 prefetched / 1024.0,
                 reused / 1024.0,
+                abandoned / 1024.0,
             );
             return;
         }
@@ -628,7 +719,7 @@ mod io_stats {
         tracing::info!(
             "disk reads (VICTORY_DSTORAGE_IO={io:?}, {} readers): {:.1} MB/s, {:.0} reads a second of {:.0} KB \
              on average, {:.2} ms a read on average (longest {:.1} ms); the readers spent {:.0} % of the time \
-             reading (summed, over 100 % = side by side); read-ahead fetched {:.0} KB and reused {:.0} KB",
+             reading (summed, over 100 % = side by side); read-ahead fetched {:.0} KB, reused {:.0} KB, abandoned {:.0} KB",
             super::worker_count(),
             bytes / secs / 1e6,
             reads as f64 / secs,
@@ -638,6 +729,7 @@ mod io_stats {
             busy / 1e9 / secs * 100.0,
             prefetched / 1024.0,
             reused / 1024.0,
+            abandoned / 1024.0,
         );
     }
 }
@@ -2323,6 +2415,132 @@ mod tests {
         assert_eq!(stats.prefetched, 0);
         assert_eq!(stats.reused, 0);
         assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn interleaved_archives_keep_independent_read_ahead_windows() {
+        const PIECE: usize = 48 << 10;
+        let first = pattern(1 << 20);
+        let second: Vec<_> = pattern(1 << 20)
+            .into_iter()
+            .map(|byte| byte ^ 0xa5)
+            .collect();
+        let sources = [(11, first), (22, second)];
+        let calls = std::cell::Cell::new(0);
+        let mut pool = ReadAheadPool::default();
+        let mut physical_bytes = 0;
+        let mut reused = 0;
+        let mut prefetched = 0;
+
+        // Model two packed archive streams alternating on the same worker.
+        // A one-window cache loses each file's tail whenever the other file
+        // is read; the bounded pool keeps both tails available.
+        for (file, piece) in [
+            (11, 0),
+            (11, 1),
+            (22, 0),
+            (22, 1),
+            (11, 2),
+            (22, 2),
+            (11, 3),
+            (22, 3),
+        ] {
+            let offset = piece * PIECE;
+            let mut out = vec![0; PIECE];
+            let (count, stats) = pool
+                .read(file, &mut out, offset as u64, |buffer, at| {
+                    calls.set(calls.get() + 1);
+                    let source = &sources.iter().find(|(id, _)| *id == file).unwrap().1;
+                    let start = at as usize;
+                    let count = buffer.len().min(source.len().saturating_sub(start));
+                    buffer[..count].copy_from_slice(&source[start..start + count]);
+                    Ok(count)
+                })
+                .unwrap();
+            assert_eq!(count, PIECE);
+            let source = &sources.iter().find(|(id, _)| *id == file).unwrap().1;
+            assert_eq!(out, source[offset..offset + PIECE]);
+            physical_bytes += stats.bytes;
+            reused += stats.reused;
+            prefetched += stats.prefetched;
+        }
+
+        // Compare the same access order with the previous one-window policy.
+        let single_calls = std::cell::Cell::new(0);
+        let mut single = OneReadAhead::default();
+        let mut single_physical_bytes = 0;
+        for (file, piece) in [
+            (11, 0),
+            (11, 1),
+            (22, 0),
+            (22, 1),
+            (11, 2),
+            (22, 2),
+            (11, 3),
+            (22, 3),
+        ] {
+            let mut out = vec![0; PIECE];
+            let (_, stats) = read_one_ahead(
+                &mut single,
+                file,
+                &mut out,
+                (piece * PIECE) as u64,
+                |buffer, at| {
+                    single_calls.set(single_calls.get() + 1);
+                    let source = &sources.iter().find(|(id, _)| *id == file).unwrap().1;
+                    let start = at as usize;
+                    let count = buffer.len().min(source.len().saturating_sub(start));
+                    buffer[..count].copy_from_slice(&source[start..start + count]);
+                    Ok(count)
+                },
+            )
+            .unwrap();
+            single_physical_bytes += stats.bytes;
+        }
+
+        assert_eq!(pool.len, READ_AHEAD_ARCHIVES_PER_WORKER);
+        assert_eq!(
+            calls.get(),
+            6,
+            "two retained windows avoid two backing reads"
+        );
+        assert_eq!(single_calls.get(), 8, "one window loses both cached tails");
+        assert_eq!(
+            physical_bytes, single_physical_bytes,
+            "the shorter schedule does not increase bytes read"
+        );
+        assert_eq!(physical_bytes, (512 << 10) as u64);
+        assert_eq!(reused, (128 << 10) as u64);
+        assert_eq!(prefetched, (256 << 10) as u64);
+    }
+
+    #[test]
+    fn read_ahead_pool_evicts_lru_and_accounts_for_unused_tail() {
+        const PIECE: usize = 48 << 10;
+        let source = pattern(1 << 20);
+        let mut pool = ReadAheadPool::default();
+        let mut disk = |buffer: &mut [u8], at: u64| {
+            let start = at as usize;
+            let count = buffer.len().min(source.len().saturating_sub(start));
+            buffer[..count].copy_from_slice(&source[start..start + count]);
+            Ok(count)
+        };
+
+        for (file, offset) in [(1, 0), (1, PIECE), (2, 0), (2, PIECE)] {
+            let mut out = vec![0; PIECE];
+            pool.read(file, &mut out, offset as u64, &mut disk).unwrap();
+        }
+
+        let mut out = vec![0; PIECE];
+        let (_, stats) = pool.read(3, &mut out, 0, &mut disk).unwrap();
+        assert_eq!(out, source[..PIECE]);
+        assert_eq!(stats.abandoned, ONE_READ_AHEAD_START as u64);
+        assert_eq!(pool.len, READ_AHEAD_ARCHIVES_PER_WORKER);
+        assert!(
+            pool.entries[..pool.len]
+                .iter()
+                .all(|entry| entry.ahead.file != 1)
+        );
     }
 
     #[test]

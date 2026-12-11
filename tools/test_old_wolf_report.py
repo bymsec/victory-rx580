@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -7,6 +9,25 @@ import old_wolf_report as report
 
 
 class DirectStorageReportTests(unittest.TestCase):
+    def test_runtime_log_report_shows_hdd_and_abandoned_read_ahead(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "runtime.log"
+            path.write_text(
+                "disk reads (VICTORY_DSTORAGE_IO=Handles, 4 readers): 5.9 MB/s, "
+                "96 reads a second of 48 KB on average, 7.56 ms a read on average "
+                "(longest 274.7 ms); the readers spent 14 % of the time reading; "
+                "read-ahead fetched 64 KB, reused 32 KB, abandoned 8 KB\n"
+                "disk read-ahead fetched 0 KB, reused 16 KB, and abandoned 4 KB "
+                "without a backing-read sample\n",
+                encoding="utf-8",
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                report.report_runtime_log("hdd", path)
+            self.assertIn("5.9 MB/s", output.getvalue())
+            self.assertIn("abandoned 8 KB", output.getvalue())
+            self.assertIn("reused 16 KB", output.getvalue())
+
     def test_correlates_requests_status_write_and_title_poll(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "run.tsv"
