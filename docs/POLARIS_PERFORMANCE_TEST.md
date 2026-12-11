@@ -29,6 +29,10 @@ when it is actively alternating between two archives, each window stays at
 buffer, avoiding a second copy. Periodic disk summaries report fetched,
 reused, and abandoned read-ahead bytes to show whether the access pattern
 benefits from it.
+Compressed file inputs and zlib-to-BCPack intermediates also reuse per-worker
+scratch buffers up to 1 MiB; one-off larger requests are temporary and do not
+raise the retained per-worker buffer budget. Memory-backed inputs remain
+borrowed directly from the title.
 
 Pipeline boot warming and known compute-pipeline reuse remain in place. The
 Polaris mesh fallback and staging changes are also included in this branch.

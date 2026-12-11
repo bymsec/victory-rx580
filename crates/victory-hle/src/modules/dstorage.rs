@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1776,6 +1775,55 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Per-worker scratch for compressed file input and the zlib-to-BCPack
+/// intermediate. Retaining at most 1 MiB per buffer bounds memory even when
+/// a title submits a single unusually large request.
+const REUSABLE_BUFFER_MAX: usize = 1 << 20;
+
+thread_local! {
+    static COMPRESSED_SOURCE: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+    static DECOMPRESSION_INTERMEDIATE: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+}
+
+fn with_reusable_buffer<R>(
+    pool: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    size: usize,
+    use_buffer: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    if size > REUSABLE_BUFFER_MAX {
+        let mut one_off = vec![0; size];
+        return use_buffer(&mut one_off);
+    }
+    let mut buffer = pool.with_borrow_mut(std::mem::take);
+    buffer.resize(size, 0);
+    let result = use_buffer(&mut buffer);
+    pool.with_borrow_mut(|cached| {
+        if cached.capacity() < buffer.capacity() {
+            *cached = buffer;
+        }
+    });
+    result
+}
+
+/// Calls `use_source` with a compressed source. File-backed input uses a
+/// per-worker reusable buffer; title-owned memory remains borrowed in place.
+fn with_source<R>(
+    request: &Request,
+    read_error: impl FnOnce(HRESULT) -> HRESULT,
+    use_source: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let size = request.source_size as usize;
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `size` bytes until completion.
+        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return use_source(bytes);
+    }
+    with_reusable_buffer(&COMPRESSED_SOURCE, size, |bytes| {
+        read_into(request, bytes).map_err(read_error)?;
+        use_source(bytes)
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1809,23 +1857,39 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
+    let tables = if bc != 0 {
+        Some(bcpack_tables()?)
     } else {
-        source
+        None
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    with_source(
+        request,
+        |hr| fail(hr, "reading the source"),
+        |source| {
+            if bc != 0 && options & ZLIB != 0 {
+                // The console's order: zlib first, then BCPack.
+                with_reusable_buffer(
+                    &DECOMPRESSION_INTERMEDIATE,
+                    request.intermediate_size as usize,
+                    |packed| {
+                        let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                        into_destination(request, size, |out| {
+                            bcpack::decode(bc, &packed[..n], out, tables.unwrap())
+                                .map(|()| out.len())
+                                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                        })
+                    },
+                )
+            } else {
+                into_destination(request, size, |out| match tables {
+                    Some(tables) => bcpack::decode(bc, source, out, tables)
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                    None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+                })
+            }
+        },
+    )?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1920,20 +1984,6 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
     Tables::parse(&bytes).map_err(|e| e.to_string())
-}
-
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2361,6 +2411,50 @@ mod tests {
         assert_eq!(resolve_worker_count(None, None, 12, false), 12);
         assert_eq!(resolve_worker_count(Some(8), Some(6), 12, true), 8);
         assert_eq!(resolve_worker_count(Some(0), Some(6), 12, true), 1);
+    }
+
+    #[test]
+    fn reusable_scratch_recycles_normal_requests_and_drops_oversized_capacity() {
+        thread_local! {
+            static TEST_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+        }
+
+        let first = with_reusable_buffer(&TEST_BUFFER, 256, |buffer| {
+            buffer.fill(0x5a);
+            buffer.as_ptr() as usize
+        });
+        let second = with_reusable_buffer(&TEST_BUFFER, 256, |buffer| {
+            assert!(buffer.iter().all(|&byte| byte == 0x5a));
+            buffer.as_ptr() as usize
+        });
+        assert_eq!(first, second, "the same allocation serves repeated requests");
+
+        let retained = TEST_BUFFER.with_borrow(Vec::capacity);
+        with_reusable_buffer(&TEST_BUFFER, REUSABLE_BUFFER_MAX + 1, |_| ());
+        assert_eq!(
+            TEST_BUFFER.with_borrow(Vec::capacity),
+            retained,
+            "oversized one-off requests are not retained on worker threads"
+        );
+    }
+
+    #[test]
+    fn memory_sources_stay_borrowed_without_copying_to_scratch() {
+        let source = pattern(257);
+        let request = request(
+            MEMORY_SOURCE,
+            std::ptr::null_mut(),
+            0,
+            source.as_ptr().cast(),
+            0,
+            source.len(),
+        );
+        let pointer = with_source(&request, |hr| hr, |bytes| {
+            assert_eq!(bytes, source);
+            Ok(bytes.as_ptr() as usize)
+        })
+        .unwrap();
+        assert_eq!(pointer, source.as_ptr() as usize);
     }
 
     #[test]
