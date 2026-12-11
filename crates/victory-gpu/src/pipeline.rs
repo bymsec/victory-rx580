@@ -114,10 +114,12 @@ pub(crate) fn kept() -> [u64; 7] {
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
+    let mut fresh = false;
+    let shader = shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            fresh = true;
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -132,7 +134,14 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
             })
         })
-        .clone()
+        .clone();
+    drop(shaders);
+    // Index only new containers; repeated pipeline requests keep the hot path
+    // to the existing content-hash lookup.
+    if fresh {
+        deserialize::note(&shader);
+    }
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -975,6 +984,7 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 pub(crate) mod host;
+pub(crate) mod deserialize;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]

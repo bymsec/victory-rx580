@@ -452,7 +452,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = pipeline::deserialize::compute as *const (); // 0x218 DeserializeComputePipelineStateX
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -513,6 +513,21 @@ mod tests {
         // A Device8 method we have not written fails without crashing.
         let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
         assert_eq!(missing(), E_NOTIMPL);
+    }
+
+    #[test]
+    fn compute_pipeline_deserialization_slot_uses_the_guarded_handler() {
+        type Deserialize = extern "system" fn(
+            This,
+            *const pipeline::deserialize::ComputeParts,
+            *const Iid,
+            *mut This,
+        ) -> HRESULT;
+        let method = slot::<Deserialize>(device(), 0x218);
+        assert_eq!(
+            method as *const (),
+            pipeline::deserialize::compute as *const ()
+        );
     }
 
     /// A device child, and the DXGI device, hand out the device as any
