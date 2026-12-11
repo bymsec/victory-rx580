@@ -273,3 +273,19 @@ pub fn dstorage_file_reads_on() -> bool {
 /// CPU-count-derived worker thread profile (`VICTORY_CPU_PROFILE=1`; default OFF).
 #[cfg(windows)]
 pub use cores::{CpuProfile, cpu_profile};
+
+/// Whether the opt-in, balanced RX 580 performance profile is active
+/// (`VICTORY_POLARIS_PERF=1`). Individual `VICTORY_*` settings continue to
+/// take precedence over profile defaults.
+pub fn polaris_performance_profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_POLARIS_PERF").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "balanced Polaris performance profile enabled (VICTORY_POLARIS_PERF=1; explicit settings win)"
+            );
+        }
+        on
+    })
+}

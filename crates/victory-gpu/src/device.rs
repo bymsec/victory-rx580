@@ -346,16 +346,14 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// The remaining unknown device method, slot 0x1c8 (graphics pipeline
+/// deserialization). The title calls it at `title+0x2477578` as `(this,
+/// description, interface id, out)`, asks for `ID3D12PipelineState`, and on
+/// success draws with the returned object. The console packet layout is not
+/// decoded yet, so it returns `E_NOTIMPL` and leaves `out` null; the bounded
+/// opt-in trace records safe samples to support a correct implementation.
+/// Returning `S_OK` without making the pipeline would hand the title whatever
+/// its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -369,7 +367,11 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE.get_or_init(|| {
+        std::env::var_os("VICTORY_GRAPHICS_PSO_TRACE").is_some_and(|v| v == "1")
+    });
+    if log_unknown_pipeline_call(calls, trace) {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
         #[cfg(windows)]
@@ -397,6 +399,12 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// Keep normal logs sparse; an opt-in short capture retains the first 64
+/// descriptions per method without allowing a bad title loop to flood logs.
+fn log_unknown_pipeline_call(calls: u32, trace: bool) -> bool {
+    calls <= 4 || calls.is_power_of_two() || (trace && calls <= 64)
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -477,6 +485,15 @@ static FUNCTIONS: Table<160> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn graphics_pipeline_trace_is_bounded_and_keeps_default_samples() {
+        assert!(log_unknown_pipeline_call(1, false));
+        assert!(log_unknown_pipeline_call(8, false));
+        assert!(!log_unknown_pipeline_call(7, false));
+        assert!(log_unknown_pipeline_call(64, true));
+        assert!(!log_unknown_pipeline_call(65, true));
+    }
 
     fn create_as(iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;

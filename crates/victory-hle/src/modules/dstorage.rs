@@ -326,16 +326,30 @@ fn worker_count() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         let asked = std::env::var("VICTORY_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        asked
-            .unwrap_or_else(|| {
-                #[cfg(windows)]
-                if let Some(p) = victory_gpu::cpu_profile() {
-                    return p.dstorage;
-                }
-                std::thread::available_parallelism().map_or(4, |n| n.get())
-            })
-            .clamp(1, 32)
+        #[cfg(windows)]
+        let profiled = victory_gpu::cpu_profile().map(|p| p.dstorage);
+        #[cfg(not(windows))]
+        let profiled = None;
+        let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let polaris = victory_gpu::polaris_performance_profile();
+        resolve_worker_count(asked, profiled, available, polaris)
     })
+}
+
+/// Use a small HDD-friendly worker pool in the integrated profile: several
+/// reads can progress together without turning a seek-heavy disk into a
+/// twelve-reader queue. Explicit worker counts remain authoritative.
+fn resolve_worker_count(
+    asked: Option<usize>,
+    profiled: Option<usize>,
+    available: usize,
+    polaris: bool,
+) -> usize {
+    let workers = asked.unwrap_or_else(|| {
+        let count = profiled.unwrap_or(available);
+        if polaris { count.min(4) } else { count }
+    });
+    workers.clamp(1, 32)
 }
 
 impl Files {
@@ -384,10 +398,11 @@ impl Files {
                 let stats = ReadStats::from_result(&read);
                 (read, stats)
             }
-            (None, Io::One) => {
+            (file, Io::One | Io::Handles) => {
+                let file = file.unwrap_or(&self.first);
                 let read = ONE_READ_AHEAD.with_borrow_mut(|ahead| {
                     read_one_ahead(ahead, self.id, out, offset, |buffer, at| {
-                        self.first.seek_read(buffer, at)
+                        file.seek_read(buffer, at)
                     })
                 });
                 match read {
@@ -408,7 +423,8 @@ impl Files {
 
 /// Read ahead only after this worker has proved that requests from the same
 /// archive are contiguous. This keeps random HDD reads unchanged while
-/// amortizing seeks across packed runs of adjacent archive entries.
+/// amortizing seeks across packed runs of adjacent archive entries in both
+/// single-handle and per-worker-handle modes.
 const ONE_READ_AHEAD_BYTES: usize = 256 << 10;
 const ONE_READ_AHEAD_START: usize = 64 << 10;
 const ONE_READ_AHEAD_MAX_REQUEST: usize = 1 << 20;
@@ -2233,6 +2249,16 @@ mod tests {
     }
 
     #[test]
+    fn worker_profile_caps_hdd_concurrency_but_keeps_explicit_values() {
+        assert_eq!(resolve_worker_count(None, Some(6), 12, true), 4);
+        assert_eq!(resolve_worker_count(None, None, 12, true), 4);
+        assert_eq!(resolve_worker_count(None, Some(6), 12, false), 6);
+        assert_eq!(resolve_worker_count(None, None, 12, false), 12);
+        assert_eq!(resolve_worker_count(Some(8), Some(6), 12, true), 8);
+        assert_eq!(resolve_worker_count(Some(0), Some(6), 12, true), 1);
+    }
+
+    #[test]
     fn sequential_single_handle_reads_share_bounded_archive_windows() {
         const PIECE: usize = 48 << 10;
         let source = pattern(2 << 20);
@@ -2599,22 +2625,23 @@ mod tests {
         }
     }
 
-    /// The production single-handle path reuses only bytes from the same file
-    /// and returns the exact requested slice across adjacent archive reads.
+    /// Both production handle modes return exact slices across adjacent
+    /// archive reads; worker handles retain their own bounded read-ahead.
     #[test]
-    fn sequential_single_handle_file_reads_return_exact_bytes() {
+    fn sequential_file_reads_return_exact_bytes_in_both_handle_modes() {
         const PIECE: usize = 48 << 10;
         let plain = pattern(2 << 20);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.bin");
         std::fs::write(&path, &plain).unwrap();
-        let file = Files::open_for_test(path.to_str().unwrap(), Io::One);
-
-        for index in 0..6 {
-            let offset = index * PIECE;
-            let mut out = vec![0u8; PIECE];
-            assert_eq!(file.read_at(&mut out, offset as u64).unwrap(), PIECE);
-            assert_eq!(out, plain[offset..offset + PIECE]);
+        for mode in [Io::One, Io::Handles] {
+            let file = Files::open_for_test(path.to_str().unwrap(), mode);
+            for index in 0..6 {
+                let offset = index * PIECE;
+                let mut out = vec![0u8; PIECE];
+                assert_eq!(file.read_at(&mut out, offset as u64).unwrap(), PIECE);
+                assert_eq!(out, plain[offset..offset + PIECE]);
+            }
         }
     }
 

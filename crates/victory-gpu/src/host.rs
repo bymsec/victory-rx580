@@ -4019,29 +4019,62 @@ mod relay_tests {
 /// and `VICTORY_LATE_WAIT_LISTS` is unset (from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
 const FLIGHT_PACE_LISTS: usize = 512;
 
-/// Whether flight-pipeline pacing fixes are enabled (`VICTORY_FLIGHT_PACE=1`,
-/// off by default; from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0):
-/// 1. Raises default `late_most()` from 256 to 512 lists (unless explicitly
-///    overridden via `VICTORY_LATE_WAIT_LISTS`) and drops `host.submitted`
+/// Whether flight-pipeline pacing fixes are enabled (`VICTORY_FLIGHT_PACE=1`
+/// or `VICTORY_POLARIS_PERF=1`): both release `host.submitted` before blocking
+/// waits. The balanced profile retains the existing 256-list limit; the
+/// explicit switch raises it to 512 (unless `VICTORY_LATE_WAIT_LISTS` is set).
+/// The pacing changes originate in larpxiaohu/victory-xiaohu v2.2
+/// (b4a59d300), GPL-3.0.
+/// 1. Drops `host.submitted`
 ///    before waiting in `WHY_MOST`.
 /// 2. In `settle_now(WHY_FENCE | WHY_VALUE)` with `relay()` on, snapshots the
 ///    currently queued/settling item watermark under `host.submitted` + `LINE`,
 ///    releases `host.submitted` immediately, and waits in `relay_wait` for
 ///    `landed_items >= want` so blocking fence/value waits never hold
 ///    `host.submitted` across GPU waits.
-fn flight_pace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_FLIGHT_PACE").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("flight pacing enabled (VICTORY_FLIGHT_PACE=1)");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlightPaceMode {
+    Off,
+    Balanced,
+    Explicit,
+}
+
+fn resolve_flight_pace(explicit: Option<bool>, polaris: bool) -> FlightPaceMode {
+    match explicit {
+        Some(true) => FlightPaceMode::Explicit,
+        Some(false) => FlightPaceMode::Off,
+        None if polaris => FlightPaceMode::Balanced,
+        None => FlightPaceMode::Off,
+    }
+}
+
+fn flight_pace_mode() -> FlightPaceMode {
+    static MODE: OnceLock<FlightPaceMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let explicit = std::env::var_os("VICTORY_FLIGHT_PACE").map(|v| v == "1");
+        let mode = resolve_flight_pace(explicit, crate::polaris_performance_profile());
+        match mode {
+            FlightPaceMode::Off => {}
+            FlightPaceMode::Balanced => {
+                tracing::info!("balanced flight pacing enabled by VICTORY_POLARIS_PERF=1")
+            }
+            FlightPaceMode::Explicit => tracing::info!("flight pacing enabled (VICTORY_FLIGHT_PACE=1)"),
         }
-        on
+        mode
     })
 }
 
-fn resolve_late_most(explicit: Option<usize>, pace: bool) -> usize {
-    explicit.unwrap_or(if pace { FLIGHT_PACE_LISTS } else { 256 }).max(1)
+fn flight_pace() -> bool {
+    flight_pace_mode() != FlightPaceMode::Off
+}
+
+fn resolve_late_most(explicit: Option<usize>, pace: FlightPaceMode) -> usize {
+    explicit
+        .unwrap_or(match pace {
+            FlightPaceMode::Explicit => FLIGHT_PACE_LISTS,
+            FlightPaceMode::Off | FlightPaceMode::Balanced => 256,
+        })
+        .max(1)
 }
 
 fn settle_now_releases_submit_lock(why: usize, relay_on: bool, pace: bool) -> bool {
@@ -4064,7 +4097,7 @@ fn late_most() -> usize {
     *MOST.get_or_init(|| {
         resolve_late_most(
             std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()),
-            flight_pace(),
+            flight_pace_mode(),
         )
     })
 }
@@ -16834,9 +16867,10 @@ mod flight_pace_tests {
 
     #[test]
     fn flight_pace_unset_matches_defaults() {
-        assert_eq!(resolve_late_most(None, false), 256);
-        assert_eq!(resolve_late_most(Some(128), false), 128);
-        assert_eq!(resolve_late_most(Some(0), false), 1);
+        assert_eq!(resolve_flight_pace(None, false), FlightPaceMode::Off);
+        assert_eq!(resolve_late_most(None, FlightPaceMode::Off), 256);
+        assert_eq!(resolve_late_most(Some(128), FlightPaceMode::Off), 128);
+        assert_eq!(resolve_late_most(Some(0), FlightPaceMode::Off), 1);
         for why in [WHY_SYNC, WHY_VALUE, WHY_MOST, WHY_FENCE] {
             assert!(!settle_now_releases_submit_lock(why, true, false));
             assert!(!settle_now_releases_submit_lock(why, false, false));
@@ -16845,10 +16879,19 @@ mod flight_pace_tests {
 
     #[test]
     fn flight_pace_on_raises_late_most_and_respects_override() {
-        assert_eq!(resolve_late_most(None, true), FLIGHT_PACE_LISTS);
+        assert_eq!(resolve_flight_pace(Some(true), true), FlightPaceMode::Explicit);
+        assert_eq!(resolve_late_most(None, FlightPaceMode::Explicit), FLIGHT_PACE_LISTS);
         assert_eq!(FLIGHT_PACE_LISTS, 512);
-        assert_eq!(resolve_late_most(Some(384), true), 384);
-        assert_eq!(resolve_late_most(Some(0), true), 1);
+        assert_eq!(resolve_late_most(Some(384), FlightPaceMode::Explicit), 384);
+        assert_eq!(resolve_late_most(Some(0), FlightPaceMode::Explicit), 1);
+    }
+
+    #[test]
+    fn balanced_profile_paces_without_raising_memory_ceiling() {
+        assert_eq!(resolve_flight_pace(None, true), FlightPaceMode::Balanced);
+        assert_eq!(resolve_flight_pace(Some(false), true), FlightPaceMode::Off);
+        assert_eq!(resolve_late_most(None, FlightPaceMode::Balanced), 256);
+        assert_eq!(resolve_late_most(Some(320), FlightPaceMode::Balanced), 320);
     }
 
     #[test]
