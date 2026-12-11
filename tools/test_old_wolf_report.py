@@ -33,7 +33,7 @@ class DirectStorageReportTests(unittest.TestCase):
             path = Path(temporary) / "run.tsv"
             path.write_text(
                 "F\t10\tD:\\game\\world.pak\n"
-                "R\t3\t0\t10\t0\t4096\t4096\t200000\t1000\t1001\t1002\t1012\t0\t3000\t128\taa\taa\t0\n"
+                "R\t3\t0\t10\t0\t4096\t4096\t200000\t1000\t1001\t1002\t1012\t0\t3000\t128\taa\taa\t0\t10000\t0\t2000\t3000\t0\t5000\t1000\t1000\n"
                 "R\t3\t1\t10\t4096\t4096\t4096\t200000\t1010\t1011\t1012\t1022\t0\t3000\t4224\taa\taa\t0\n"
                 "S\t20\t0\t2\t1021\t1023\t3\n"
                 "P\t20\t0\t1023\t1028\n",
@@ -42,6 +42,9 @@ class DirectStorageReportTests(unittest.TestCase):
             run = report.parse_log(path)
             self.assertEqual(len(run.requests), 2)
             self.assertEqual(run.requests[0].queue_ms, 1)
+            self.assertEqual(run.requests[0].service_ns, 10_000)
+            self.assertEqual(run.requests[0].inflate_ns, 3_000)
+            self.assertEqual(run.requests[0].destination_ns, 5_000)
             self.assertEqual(run.files[0x10], "D:\\game\\world.pak")
             flush, poll, covered = report.status_metrics(run)
             self.assertEqual(flush, [1])

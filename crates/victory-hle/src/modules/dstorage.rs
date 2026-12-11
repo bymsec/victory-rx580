@@ -1080,7 +1080,51 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 /// seen), every file opened (`F`), and each second what the title's mapping
 /// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
 /// Unix epoch. Request rows also include destination/list addresses and page
-/// list hashes when `VICTORY_DSTORAGE_TRACE` is enabled.
+/// list hashes when `VICTORY_DSTORAGE_TRACE` is enabled. New rows append
+/// nanosecond stage timings when the log is enabled: permit wait, file read,
+/// zlib inflate, BCPack decode, and destination bookkeeping outside the fill
+/// callback. Enqueue and worker-queue durations are also appended precisely.
+#[derive(Default)]
+struct RequestStages {
+    enabled: bool,
+    file_wait_ns: u64,
+    file_read_ns: u64,
+    inflate_ns: u64,
+    bcpack_ns: u64,
+    destination_ns: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    FileRead,
+    Inflate,
+    Bcpack,
+}
+
+impl RequestStages {
+    fn begin(&self) -> Option<std::time::Instant> {
+        self.enabled.then(std::time::Instant::now)
+    }
+
+    fn end(&mut self, stage: Stage, started: Option<std::time::Instant>) {
+        let Some(started) = started else { return };
+        let ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let slot = match stage {
+            Stage::FileRead => &mut self.file_read_ns,
+            Stage::Inflate => &mut self.inflate_ns,
+            Stage::Bcpack => &mut self.bcpack_ns,
+        };
+        *slot = slot.saturating_add(ns);
+    }
+
+    fn measure<T>(&mut self, stage: Stage, action: impl FnOnce() -> T) -> T {
+        let started = self.begin();
+        let result = action();
+        self.end(stage, started);
+        result
+    }
+}
+
 pub(crate) mod stream_log {
     use super::*;
     use std::io::Write;
@@ -1126,31 +1170,49 @@ pub(crate) mod stream_log {
         }
     }
 
-    pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
+    pub(super) fn request(
+        job: &Job,
+        started: std::time::Instant,
+        finished: std::time::Instant,
+        result: &Result<(), HRESULT>,
+        stages: &RequestStages,
+    ) {
         if !on() {
             return;
         }
         let now = now();
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
+        let enqueue_ns = job.note.enqueued.zip(job.note.submitted)
+            .map_or(0, |(at, submitted)| submitted.saturating_duration_since(at).as_nanos() as u64);
+        let queue_ns = job.note.submitted
+            .map_or(0, |submitted| started.saturating_duration_since(submitted).as_nanos() as u64);
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{:x}\t{}\t{:x}\t{:x}\t{}",
-            job.lane,
-            job.seq,
-            r.source as usize,
-            r.offset,
-            r.source_size,
-            r.destination_size,
-            r.options,
-            ago(job.note.enqueued),
-            ago(job.note.submitted),
-            ago(Some(started)),
-            result.err().unwrap_or(0),
-            r.destination as usize,
-            r.page_offset,
-            job.note.at_enqueue,
-            job.note.at_submit,
-            u8::from(job.note.early),
+            "R\t{lane}\t{seq}\t{source:x}\t{offset}\t{source_bytes}\t{destination_bytes}\t{options:x}\t{enqueued}\t{submitted}\t{started_at}\t{now}\t{error:x}\t{destination:x}\t{page_offset}\t{hash_enqueued:x}\t{hash_submitted:x}\t{early}\t{service_ns}\t{file_wait_ns}\t{file_read_ns}\t{inflate_ns}\t{bcpack_ns}\t{destination_ns}\t{enqueue_ns}\t{queue_ns}",
+            lane = job.lane,
+            seq = job.seq,
+            source = r.source as usize,
+            offset = r.offset,
+            source_bytes = r.source_size,
+            destination_bytes = r.destination_size,
+            options = r.options,
+            enqueued = ago(job.note.enqueued),
+            submitted = ago(job.note.submitted),
+            started_at = ago(Some(started)),
+            error = result.err().unwrap_or(0),
+            destination = r.destination as usize,
+            page_offset = r.page_offset,
+            hash_enqueued = job.note.at_enqueue,
+            hash_submitted = job.note.at_submit,
+            early = u8::from(job.note.early),
+            service_ns = finished.saturating_duration_since(started).as_nanos(),
+            file_wait_ns = stages.file_wait_ns,
+            file_read_ns = stages.file_read_ns,
+            inflate_ns = stages.inflate_ns,
+            bcpack_ns = stages.bcpack_ns,
+            destination_ns = stages.destination_ns,
+            enqueue_ns = enqueue_ns,
+            queue_ns = queue_ns,
         ));
     }
 }
@@ -1173,10 +1235,15 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let mut stages = RequestStages {
+            enabled: stream_log::on(),
+            ..RequestStages::default()
+        };
+        let result = execute_with_stages(&job.request, &mut stages);
+        let finished = std::time::Instant::now();
         reading.end();
         walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
+        stream_log::request(&job, started, finished, &result, &stages);
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
@@ -1810,22 +1877,27 @@ fn with_reusable_buffer<R>(
 fn with_source<R>(
     request: &Request,
     read_error: impl FnOnce(HRESULT) -> HRESULT,
-    use_source: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+    stages: &mut RequestStages,
+    use_source: impl FnOnce(&[u8], &mut RequestStages) -> Result<R, HRESULT>,
 ) -> Result<R, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return use_source(bytes);
+        return use_source(bytes, stages);
     }
     with_reusable_buffer(&COMPRESSED_SOURCE, size, |bytes| {
-        read_into(request, bytes).map_err(read_error)?;
-        use_source(bytes)
+        read_into(request, bytes, stages).map_err(read_error)?;
+        use_source(bytes, stages)
     })
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    execute_with_stages(request, &mut RequestStages::default())
+}
+
+fn execute_with_stages(request: &Request, stages: &mut RequestStages) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1854,8 +1926,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination_profiled(request, size, stages, |out, stages| {
+            read_into(request, out, stages).map(|()| size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
@@ -1865,27 +1939,36 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     with_source(
         request,
         |hr| fail(hr, "reading the source"),
-        |source| {
+        stages,
+        |source, stages| {
             if bc != 0 && options & ZLIB != 0 {
                 // The console's order: zlib first, then BCPack.
                 with_reusable_buffer(
                     &DECOMPRESSION_INTERMEDIATE,
                     request.intermediate_size as usize,
                     |packed| {
-                        let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
-                        into_destination(request, size, |out| {
-                            bcpack::decode(bc, &packed[..n], out, tables.unwrap())
+                        let n = stages
+                            .measure(Stage::Inflate, || inflate(source, packed))
+                            .map_err(|hr| fail(hr, "zlib"))?;
+                        into_destination_profiled(request, size, stages, |out, stages| {
+                            stages
+                                .measure(Stage::Bcpack, || {
+                                    bcpack::decode(bc, &packed[..n], out, tables.unwrap())
+                                })
                                 .map(|()| out.len())
                                 .map_err(|e| fail(INVALID_DATA, &e.to_string()))
                         })
                     },
                 )
             } else {
-                into_destination(request, size, |out| match tables {
-                    Some(tables) => bcpack::decode(bc, source, out, tables)
+                into_destination_profiled(request, size, stages, |out, stages| match tables {
+                    Some(tables) => stages
+                        .measure(Stage::Bcpack, || bcpack::decode(bc, source, out, tables))
                         .map(|()| out.len())
                         .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-                    None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+                    None => stages
+                        .measure(Stage::Inflate, || inflate(source, out))
+                        .map_err(|hr| fail(hr, "zlib")),
                 })
             }
         },
@@ -2052,18 +2135,24 @@ fn file_read_limit() -> Option<&'static FileReadLimit> {
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into(request: &Request, out: &mut [u8], stages: &mut RequestStages) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    let wait_started = stages.begin();
     let _permit = file_read_limit().map(FileReadLimit::acquire);
+    if let Some(wait_started) = wait_started {
+        let ns = wait_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        stages.file_wait_ns = stages.file_wait_ns.saturating_add(ns);
+    }
     // SAFETY: a file object we created; the title keeps it open.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .files;
     let started = std::time::Instant::now();
+    let stage_started = stages.begin();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
         if done == out.len() {
@@ -2096,6 +2185,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         tries += 1;
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
+    stages.end(Stage::FileRead, stage_started);
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
 }
@@ -2153,6 +2243,36 @@ fn into_destination(
         pages = now;
     }
     Ok(())
+}
+
+/// Measures destination bookkeeping separately from the fill callback. This
+/// isolates page mapping/write overhead while the callback's read and decode
+/// stages keep their own timings.
+fn into_destination_profiled(
+    request: &Request,
+    len: usize,
+    stages: &mut RequestStages,
+    mut fill: impl FnMut(&mut [u8], &mut RequestStages) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let destination_started = stages.begin();
+    let mut fill_ns = 0u64;
+    let result = into_destination(request, len, |out| {
+        let fill_started = stages.begin();
+        let result = fill(out, stages);
+        if let Some(fill_started) = fill_started {
+            fill_ns = fill_ns.saturating_add(
+                fill_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            );
+        }
+        result
+    });
+    if let Some(destination_started) = destination_started {
+        let elapsed = destination_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        stages.destination_ns = stages
+            .destination_ns
+            .saturating_add(elapsed.saturating_sub(fill_ns));
+    }
+    result
 }
 
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
@@ -2449,7 +2569,7 @@ mod tests {
             0,
             source.len(),
         );
-        let pointer = with_source(&request, |hr| hr, |bytes| {
+        let pointer = with_source(&request, |hr| hr, &mut RequestStages::default(), |bytes, _| {
             assert_eq!(bytes, source);
             Ok(bytes.as_ptr() as usize)
         })
@@ -2685,6 +2805,40 @@ mod tests {
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
         void(queue, 0x40);
+    }
+
+    #[test]
+    fn synthetic_mixed_archive_replay_separates_read_and_decode_stages() {
+        let plain = pattern(96 << 10);
+        let packed = compress_zlib(&plain);
+        let mut contents = plain.clone();
+        let packed_at = contents.len() as u64;
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+
+        let mut raw = vec![0u8; plain.len()];
+        let raw_request = request(0, raw.as_mut_ptr().cast(), raw.len(), file, 0, raw.len());
+        let mut raw_stages = RequestStages { enabled: true, ..RequestStages::default() };
+        assert_eq!(execute_with_stages(&raw_request, &mut raw_stages), Ok(()));
+        assert_eq!(raw, plain);
+        assert!(raw_stages.file_read_ns > 0);
+        assert_eq!((raw_stages.inflate_ns, raw_stages.bcpack_ns), (0, 0));
+
+        let mut inflated = vec![0u8; plain.len()];
+        let zlib_request = request(
+            ZLIB,
+            inflated.as_mut_ptr().cast(),
+            inflated.len(),
+            file,
+            packed_at,
+            packed.len(),
+        );
+        let mut zlib_stages = RequestStages { enabled: true, ..RequestStages::default() };
+        assert_eq!(execute_with_stages(&zlib_request, &mut zlib_stages), Ok(()));
+        assert_eq!(inflated, plain);
+        assert!(zlib_stages.file_read_ns > 0);
+        assert!(zlib_stages.inflate_ns > 0);
+        assert_eq!(zlib_stages.bcpack_ns, 0);
     }
 
     #[test]

@@ -33,6 +33,14 @@ class Request:
     hash_enqueued: int = 0
     hash_submitted: int = 0
     early: bool = False
+    service_ns: int = 0
+    file_wait_ns: int = 0
+    file_read_ns: int = 0
+    inflate_ns: int = 0
+    bcpack_ns: int = 0
+    destination_ns: int = 0
+    submit_delay_ns: int = 0
+    queue_delay_ns: int = 0
 
     @property
     def submit_ms(self) -> int:
@@ -107,6 +115,14 @@ def parse_log(path: Path) -> Run:
                         hash_enqueued=number(fields[15], hex_value=True) if len(fields) >= 18 else 0,
                         hash_submitted=number(fields[16], hex_value=True) if len(fields) >= 18 else 0,
                         early=bool(number(fields[17])) if len(fields) >= 18 else False,
+                        service_ns=number(fields[18]) if len(fields) >= 26 else 0,
+                        file_wait_ns=number(fields[19]) if len(fields) >= 26 else 0,
+                        file_read_ns=number(fields[20]) if len(fields) >= 26 else 0,
+                        inflate_ns=number(fields[21]) if len(fields) >= 26 else 0,
+                        bcpack_ns=number(fields[22]) if len(fields) >= 26 else 0,
+                        destination_ns=number(fields[23]) if len(fields) >= 26 else 0,
+                        submit_delay_ns=number(fields[24]) if len(fields) >= 26 else 0,
+                        queue_delay_ns=number(fields[25]) if len(fields) >= 26 else 0,
                     ))
                 elif fields[0] == "S" and len(fields) >= 5:
                     if len(fields) >= 7:  # indexed schema
@@ -199,6 +215,16 @@ def report_run(label: str, path: Path) -> None:
     print(f"  worker queue: {ms_stats(r.queue_ms for r in requests)}")
     print(f"  read/decode/write: {ms_stats(r.service_ms for r in requests)}")
     print(f"  enqueue-to-complete: {ms_stats(r.total_ms for r in requests)}")
+    measured = [r for r in requests if r.service_ns]
+    if measured:
+        print("  precise request stages (p50 / p95 / max):")
+        for label, field in (("file-permit wait", "file_wait_ns"), ("file read", "file_read_ns"),
+                             ("zlib inflate", "inflate_ns"), ("BCPack decode", "bcpack_ns"),
+                             ("destination bookkeeping", "destination_ns")):
+            print(f"    {label}: {ms_stats(getattr(r, field) / 1e6 for r in measured)}")
+        print(f"    precise submit delay: {ms_stats(r.submit_delay_ns / 1e6 for r in measured)}")
+        print(f"    precise worker queue: {ms_stats(r.queue_delay_ns / 1e6 for r in measured)}")
+        print(f"    whole service: {ms_stats(r.service_ns / 1e6 for r in measured)}")
 
     changed = [r for r in requests if r.hash_enqueued and r.hash_submitted and r.hash_enqueued != r.hash_submitted]
     hashed = [r for r in requests if r.hash_enqueued and r.hash_submitted]

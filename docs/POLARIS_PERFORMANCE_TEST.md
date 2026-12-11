@@ -55,8 +55,11 @@ when `VICTORY_DSTORAGE_TRACE=1`, status-array indices, and the owning queue.
 That connects an archive read to its page-list batch and the title's first
 status poll. `tools/old_wolf_report.py` summarizes request queue/read latency,
 archive hot spots, page-list changes, status visibility, xmem mapping costs,
-and frame intervals from `VICTORY_TIMELINE` Chrome traces. Its parser accepts
-both the old and new tab-separated log formats.
+and frame intervals from `VICTORY_TIMELINE` Chrome traces. New request rows
+also record nanosecond permit wait, HDD read, zlib, BCPack, destination
+bookkeeping, submit delay, worker-queue delay, and total service. Destination
+bookkeeping excludes the fill callback, so its cost is separate from reads
+and transforms. The parser accepts legacy rows and the extended schema.
 
 ## RX 580 reader and frame-pacing comparison
 
