@@ -912,27 +912,34 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). A different lane can
+    /// use a free worker without consuming space reserved for the blocked read.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
+        let heads = || {
+            self.lanes.iter().filter_map(|(&id, lane)| {
+                let (seq, read) = lane.reads.front()?;
+                let class = lane.class;
+                let order = (self.clock[class], class, lane.clock, *seq, id);
+                Some((order, staging_bytes(&read.request)))
+            })
+        };
+        let (first, needed) = heads().min_by_key(|&(order, _)| order)?;
+        let ((_, class, _, _, id), staging) =
+            if needed != 0 && self.staged > 0 && self.staged + needed > self.staging {
+                self.starved = true;
+                self.refused += 1;
+                heads().filter(|&(_, bytes)| bytes == 0).min_by_key(|&(order, _)| order)?
+            } else {
+                (first, needed)
+            };
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
-        }
-        lane.reads.pop_front();
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        // A bypass consumes credit in its own class, but does not move the
+        // global clock past the read still waiting for staging.
+        self.now = first.0;
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
@@ -2409,6 +2416,35 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn blocked_staging_preserves_lane_order_and_allows_a_raw_read_elsewhere() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        l.lanes.insert(2, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 120); // The existing oversized-read exception.
+        read(&mut l, 0, ZLIB, 60);
+        read(&mut l, 0, 0, 16); // A later read on the blocked lane stays there.
+        l.submit(0, false);
+        let oversized = l.start().unwrap();
+        // The normal class has already used more of its share.
+        l.clock[1] = 300;
+        read(&mut l, 1, 0, 24);
+        read(&mut l, 2, ZLIB, 10);
+        l.submit(1, false);
+        l.submit(2, false);
+
+        let raw = l.start().expect("a second worker can read without staging");
+        assert_eq!((raw.lane, raw.staging, l.staged), (1, 0, 120));
+        l.finish(&raw, Ok(()));
+        assert!(l.start().is_none(), "staged work still needs to wait");
+        l.finish(&oversized, Ok(()));
+        let next = l.start().unwrap();
+        assert_eq!((next.lane, next.staging), (0, 60));
+        let later = l.start().unwrap();
+        assert_eq!((later.lane, later.staging), (0, 0));
     }
 
     #[test]
