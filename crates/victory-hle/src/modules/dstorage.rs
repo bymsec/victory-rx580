@@ -315,6 +315,8 @@ impl Io {
 /// A file as the workers read it: the handle the title opened, and those
 /// made from it when a worker first reads.
 struct Files {
+    /// Distinguishes this open file from a later file that reuses its handle.
+    id: u64,
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
@@ -338,13 +340,19 @@ fn worker_count() -> usize {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let workers = worker_count();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            first,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+            io,
+        }
     }
 
     #[cfg(test)]
@@ -365,14 +373,186 @@ impl Files {
             n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
         };
         let start = std::time::Instant::now();
-        let read = match (other, self.io) {
-            (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
-            (Some(file), Io::Direct) => read_direct(file, out, offset),
-            (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
+        let (read, stats) = match (other, self.io) {
+            (Some(file), Io::Overlapped) => {
+                let read = read_overlapped(file, out, offset);
+                let stats = ReadStats::from_result(&read);
+                (read, stats)
+            }
+            (Some(file), Io::Direct) => {
+                let read = read_direct(file, out, offset);
+                let stats = ReadStats::from_result(&read);
+                (read, stats)
+            }
+            (None, Io::One) => {
+                let read = ONE_READ_AHEAD.with_borrow_mut(|ahead| {
+                    read_one_ahead(ahead, self.id, out, offset, |buffer, at| {
+                        self.first.seek_read(buffer, at)
+                    })
+                });
+                match read {
+                    Ok((bytes, stats)) => (Ok(bytes), stats),
+                    Err(error) => (Err(error), ReadStats::default()),
+                }
+            }
+            (file, _) => {
+                let read = file.unwrap_or(&self.first).seek_read(out, offset);
+                let stats = ReadStats::from_result(&read);
+                (read, stats)
+            }
         };
-        io_stats::note(start, read.as_ref().map_or(0, |n| *n), self.io);
+        io_stats::note(start, stats, self.io);
         read
     }
+}
+
+/// Read ahead only after this worker has proved that requests from the same
+/// archive are contiguous. This keeps random HDD reads unchanged while
+/// amortizing seeks across packed runs of adjacent archive entries.
+const ONE_READ_AHEAD_BYTES: usize = 256 << 10;
+const ONE_READ_AHEAD_START: usize = 64 << 10;
+const ONE_READ_AHEAD_MAX_REQUEST: usize = 1 << 20;
+
+#[derive(Default)]
+struct OneReadAhead {
+    file: u64,
+    next: u64,
+    valid: bool,
+    window: usize,
+    cache_at: u64,
+    cache_pos: usize,
+    cache: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReadStats {
+    calls: u64,
+    bytes: u64,
+    prefetched: u64,
+    reused: u64,
+}
+
+impl ReadStats {
+    fn from_result(read: &std::io::Result<usize>) -> ReadStats {
+        read.as_ref().map_or_else(
+            |_| ReadStats::default(),
+            |&bytes| ReadStats {
+                calls: 1,
+                bytes: bytes as u64,
+                ..ReadStats::default()
+            },
+        )
+    }
+}
+
+thread_local! {
+    /// The single-handle path normally has one worker. Keeping this cache
+    /// thread-local avoids locks when a title opens several archives.
+    static ONE_READ_AHEAD: std::cell::RefCell<OneReadAhead> = std::cell::RefCell::new(OneReadAhead::default());
+}
+
+/// Serves a contiguous run from one host read, holding at most one bounded
+/// tail for the next calls. `read` is supplied separately so the cache policy
+/// can be tested without a real disk or a game archive.
+fn read_one_ahead(
+    ahead: &mut OneReadAhead,
+    file: u64,
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> std::io::Result<(usize, ReadStats)> {
+    if out.is_empty() {
+        return Ok((0, ReadStats::default()));
+    }
+
+    let sequential = ahead.valid && ahead.file == file && ahead.next == offset;
+    if !sequential {
+        ahead.cache.clear();
+        ahead.cache_pos = 0;
+        ahead.window = 0;
+    }
+
+    let mut copied = 0usize;
+    let cache_at = ahead.cache_at.saturating_add(ahead.cache_pos as u64);
+    if sequential && ahead.cache_pos < ahead.cache.len() && cache_at == offset {
+        copied = out.len().min(ahead.cache.len() - ahead.cache_pos);
+        out[..copied].copy_from_slice(&ahead.cache[ahead.cache_pos..ahead.cache_pos + copied]);
+        ahead.cache_pos += copied;
+        if ahead.cache_pos == ahead.cache.len() {
+            ahead.cache.clear();
+            ahead.cache_pos = 0;
+            ahead.window = if ahead.window == 0 {
+                ONE_READ_AHEAD_START
+            } else {
+                ahead.window.saturating_mul(2).min(ONE_READ_AHEAD_BYTES)
+            };
+        }
+    }
+    if copied == out.len() {
+        ahead.next = offset.saturating_add(copied as u64);
+        return Ok((
+            copied,
+            ReadStats {
+                reused: copied as u64,
+                ..ReadStats::default()
+            },
+        ));
+    }
+
+    let at = offset.saturating_add(copied as u64);
+    let remaining = out.len() - copied;
+    let look_ahead = sequential && out.len() <= ONE_READ_AHEAD_MAX_REQUEST;
+    let (read_bytes, prefetched) = if look_ahead {
+        let window = if ahead.window == 0 {
+            ONE_READ_AHEAD_START
+        } else {
+            ahead.window
+        };
+        let wanted = remaining.saturating_add(window);
+        ahead.scratch.resize(wanted, 0);
+        let n = match read(&mut ahead.scratch[..wanted], at) {
+            Ok(n) => n.min(wanted),
+            Err(error) => {
+                ahead.valid = false;
+                ahead.cache.clear();
+                return Err(error);
+            }
+        };
+        let delivered = n.min(remaining);
+        out[copied..copied + delivered].copy_from_slice(&ahead.scratch[..delivered]);
+        ahead.cache.clear();
+        ahead.cache_pos = 0;
+        if n > delivered {
+            ahead.cache.extend_from_slice(&ahead.scratch[delivered..n]);
+            ahead.cache_at = at.saturating_add(delivered as u64);
+        }
+        ahead.window = window;
+        (n, n - delivered)
+    } else {
+        let n = match read(&mut out[copied..], at) {
+            Ok(n) => n.min(remaining),
+            Err(error) => {
+                ahead.valid = false;
+                ahead.cache.clear();
+                return Err(error);
+            }
+        };
+        (n, 0)
+    };
+    let delivered = read_bytes.saturating_sub(prefetched).min(remaining);
+    ahead.file = file;
+    ahead.next = at.saturating_add(delivered as u64);
+    ahead.valid = true;
+    Ok((
+        copied + delivered,
+        ReadStats {
+            calls: 1,
+            bytes: read_bytes as u64,
+            prefetched: prefetched as u64,
+            reused: copied as u64,
+        },
+    ))
 }
 
 /// Disk read counters, one log line every 5 s while the game reads (12-05, v0.3.1): players with the game on
@@ -386,17 +566,25 @@ mod io_stats {
     static BYTES: AtomicU64 = AtomicU64::new(0);
     static NANOS: AtomicU64 = AtomicU64::new(0);
     static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static PREFETCHED: AtomicU64 = AtomicU64::new(0);
+    static REUSED: AtomicU64 = AtomicU64::new(0);
     static SINCE: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
     const EVERY: Duration = Duration::from_secs(5);
 
-    pub(super) fn note(start: Instant, bytes: usize, io: super::Io) {
-        let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        READS.fetch_add(1, Relaxed);
-        BYTES.fetch_add(bytes as u64, Relaxed);
-        NANOS.fetch_add(nanos, Relaxed);
-        LONGEST.fetch_max(nanos, Relaxed);
+    pub(super) fn note(start: Instant, stats: super::ReadStats, io: super::Io) {
+        if stats.calls > 0 {
+            let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            READS.fetch_add(stats.calls, Relaxed);
+            BYTES.fetch_add(stats.bytes, Relaxed);
+            NANOS.fetch_add(nanos, Relaxed);
+            LONGEST.fetch_max(nanos, Relaxed);
+        }
+        PREFETCHED.fetch_add(stats.prefetched, Relaxed);
+        REUSED.fetch_add(stats.reused, Relaxed);
         // The reader that finds 5 s gone writes the line; the others never wait for it.
-        let Ok(mut since) = SINCE.try_lock() else { return };
+        let Ok(mut since) = SINCE.try_lock() else {
+            return;
+        };
         let span = since.elapsed();
         if span < EVERY {
             return;
@@ -407,14 +595,24 @@ mod io_stats {
         let bytes = BYTES.swap(0, Relaxed) as f64;
         let busy = NANOS.swap(0, Relaxed) as f64;
         let longest = LONGEST.swap(0, Relaxed) as f64;
+        let prefetched = PREFETCHED.swap(0, Relaxed) as f64;
+        let reused = REUSED.swap(0, Relaxed) as f64;
         if reads == 0 {
+            if prefetched == 0.0 && reused == 0.0 {
+                return;
+            }
+            tracing::info!(
+                "disk read-ahead fetched {:.0} KB and reused {:.0} KB without a backing-read sample",
+                prefetched / 1024.0,
+                reused / 1024.0,
+            );
             return;
         }
         let secs = span.as_secs_f64();
         tracing::info!(
             "disk reads (VICTORY_DSTORAGE_IO={io:?}, {} readers): {:.1} MB/s, {:.0} reads a second of {:.0} KB \
              on average, {:.2} ms a read on average (longest {:.1} ms); the readers spent {:.0} % of the time \
-             reading (summed, over 100 % = side by side)",
+             reading (summed, over 100 % = side by side); read-ahead fetched {:.0} KB and reused {:.0} KB",
             super::worker_count(),
             bytes / secs / 1e6,
             reads as f64 / secs,
@@ -422,6 +620,8 @@ mod io_stats {
             busy / reads as f64 / 1e6,
             longest / 1e6,
             busy / 1e9 / secs * 100.0,
+            prefetched / 1024.0,
+            reused / 1024.0,
         );
     }
 }
@@ -2033,6 +2233,60 @@ mod tests {
     }
 
     #[test]
+    fn sequential_single_handle_reads_share_bounded_archive_windows() {
+        const PIECE: usize = 48 << 10;
+        let source = pattern(2 << 20);
+        let mut ahead = OneReadAhead::default();
+        let calls = std::cell::Cell::new(0);
+        let mut physical_bytes = 0;
+        let mut prefetched = 0;
+        let mut reused = 0;
+        let mut disk = |out: &mut [u8], offset: u64| {
+            calls.set(calls.get() + 1);
+            let start = offset as usize;
+            let count = out.len().min(source.len().saturating_sub(start));
+            out[..count].copy_from_slice(&source[start..start + count]);
+            Ok(count)
+        };
+
+        for index in 0..6 {
+            let offset = index * PIECE;
+            let mut out = vec![0; PIECE];
+            let (count, stats) =
+                read_one_ahead(&mut ahead, 7, &mut out, offset as u64, &mut disk).unwrap();
+            assert_eq!(count, PIECE);
+            assert_eq!(out, source[offset..offset + PIECE]);
+            physical_bytes += stats.bytes;
+            prefetched += stats.prefetched;
+            reused += stats.reused;
+        }
+
+        assert_eq!(
+            calls.get(),
+            3,
+            "six adjacent 48 KiB reads use half as many host reads"
+        );
+        assert_eq!(
+            physical_bytes,
+            (2 * PIECE + ONE_READ_AHEAD_START + (PIECE - (16 << 10)) + 2 * ONE_READ_AHEAD_START)
+                as u64
+        );
+        assert_eq!(prefetched, (3 * ONE_READ_AHEAD_START) as u64);
+        assert_eq!(reused, (160 << 10) as u64);
+
+        // A distant request abandons the cached tail and returns its own bytes.
+        let offset = 1 << 20;
+        let mut out = [0u8; 128];
+        let (count, stats) =
+            read_one_ahead(&mut ahead, 7, &mut out, offset as u64, &mut disk).unwrap();
+        assert_eq!(count, out.len());
+        assert_eq!(out, source[offset..offset + out.len()]);
+        assert_eq!(stats.prefetched, 0);
+        assert_eq!(stats.reused, 0);
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
     fn request_layout_is_the_titles() {
         assert_eq!(size_of::<Request>(), 0x48);
         assert_eq!(std::mem::offset_of!(Request, destination_size), 0x18);
@@ -2342,6 +2596,25 @@ mod tests {
             assert_eq!(file.read_at(&mut out, 299_999).unwrap(), 2, "{mode:?}");
             assert_eq!(file.read_at(&mut out, 300_001).unwrap(), 0, "{mode:?}");
             assert_eq!(file.read_at(&mut out, 400_000).unwrap(), 0, "{mode:?}");
+        }
+    }
+
+    /// The production single-handle path reuses only bytes from the same file
+    /// and returns the exact requested slice across adjacent archive reads.
+    #[test]
+    fn sequential_single_handle_file_reads_return_exact_bytes() {
+        const PIECE: usize = 48 << 10;
+        let plain = pattern(2 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, &plain).unwrap();
+        let file = Files::open_for_test(path.to_str().unwrap(), Io::One);
+
+        for index in 0..6 {
+            let offset = index * PIECE;
+            let mut out = vec![0u8; PIECE];
+            assert_eq!(file.read_at(&mut out, offset as u64).unwrap(), PIECE);
+            assert_eq!(out, plain[offset..offset + PIECE]);
         }
     }
 
