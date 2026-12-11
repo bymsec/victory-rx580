@@ -436,6 +436,7 @@ struct OneReadAhead {
     cache_at: u64,
     cache_pos: usize,
     cache_end: usize,
+    consumed_windows: u8,
     buffer: Vec<u8>,
 }
 
@@ -489,19 +490,32 @@ impl ReadAheadPool {
         offset: u64,
         read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
     ) -> std::io::Result<(usize, ReadStats)> {
+        self.read_with_limit(file, out, offset, ONE_READ_AHEAD_BYTES, read)
+    }
+
+    fn read_with_limit(
+        &mut self,
+        file: u64,
+        out: &mut [u8],
+        offset: u64,
+        window_limit: usize,
+        read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    ) -> std::io::Result<(usize, ReadStats)> {
         let index = if let Some(index) = self.entries[..self.len]
             .iter()
             .position(|entry| entry.ahead.file == file)
         {
             index
+        } else if self.len < READ_AHEAD_ARCHIVES_PER_WORKER {
+            // Preserve a completed archive's next offset while there is still
+            // an unused slot; another stream may alternate back immediately.
+            let index = self.len;
+            self.len += 1;
+            index
         } else if let Some(index) = self.entries[..self.len]
             .iter()
             .position(|entry| !entry.ahead.valid || entry.ahead.cache_pos == entry.ahead.cache_end)
         {
-            index
-        } else if self.len < READ_AHEAD_ARCHIVES_PER_WORKER {
-            let index = self.len;
-            self.len += 1;
             index
         } else {
             self.entries[..self.len]
@@ -512,21 +526,17 @@ impl ReadAheadPool {
         };
         self.clock = self.clock.wrapping_add(1);
         self.entries[index].last_used = self.clock;
-        // A single active archive can safely grow its window after a proven
-        // sequential run. With two active archives, keep each window small:
-        // the HDD should not trade a few saved reads for large speculative
-        // transfers across several interleaved streams.
-        let window_limit = if self.len == 1 {
-            ONE_READ_AHEAD_BYTES
-        } else {
-            ONE_READ_AHEAD_START
-        };
+        // Each archive starts at 64 KiB. A single stream grows after a full
+        // window is consumed; interleaved streams require two full windows
+        // before growing, avoiding extra speculative reads on short bursts.
+        let grow_after = if self.len == 1 { 1 } else { 2 };
         read_one_ahead_with_limit(
             &mut self.entries[index].ahead,
             file,
             out,
             offset,
             window_limit,
+            grow_after,
             read,
         )
     }
@@ -543,7 +553,7 @@ fn read_one_ahead(
     offset: u64,
     read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
 ) -> std::io::Result<(usize, ReadStats)> {
-    read_one_ahead_with_limit(ahead, file, out, offset, ONE_READ_AHEAD_BYTES, read)
+    read_one_ahead_with_limit(ahead, file, out, offset, ONE_READ_AHEAD_BYTES, 1, read)
 }
 
 fn read_one_ahead_with_limit(
@@ -552,6 +562,7 @@ fn read_one_ahead_with_limit(
     out: &mut [u8],
     offset: u64,
     window_limit: usize,
+    grow_after: u8,
     mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
 ) -> std::io::Result<(usize, ReadStats)> {
     if out.is_empty() {
@@ -566,6 +577,7 @@ fn read_one_ahead_with_limit(
         ahead.cache_pos = 0;
         ahead.cache_end = 0;
         ahead.window = 0;
+        ahead.consumed_windows = 0;
     } else {
         ahead.window = ahead.window.min(window_limit);
     }
@@ -579,11 +591,15 @@ fn read_one_ahead_with_limit(
         if ahead.cache_pos == ahead.cache_end {
             ahead.cache_pos = 0;
             ahead.cache_end = 0;
-            ahead.window = if ahead.window == 0 {
-                ONE_READ_AHEAD_START.min(window_limit)
+            if ahead.window == 0 {
+                ahead.window = ONE_READ_AHEAD_START.min(window_limit);
             } else {
-                ahead.window.saturating_mul(2).min(window_limit)
-            };
+                ahead.consumed_windows = ahead.consumed_windows.saturating_add(1);
+                if ahead.consumed_windows >= grow_after.max(1) {
+                    ahead.consumed_windows = 0;
+                    ahead.window = ahead.window.saturating_mul(2).min(window_limit);
+                }
+            }
         }
     }
     if copied == out.len() {
@@ -2726,6 +2742,58 @@ mod tests {
         assert_eq!(physical_bytes, (512 << 10) as u64);
         assert_eq!(reused, (128 << 10) as u64);
         assert_eq!(prefetched, (256 << 10) as u64);
+    }
+
+    #[test]
+    fn interleaved_read_ahead_grows_only_after_repeated_window_use() {
+        const PIECE: usize = 48 << 10;
+        const REQUESTS_PER_ARCHIVE: usize = 32;
+        let first = pattern(REQUESTS_PER_ARCHIVE * PIECE);
+        let second: Vec<_> = first.iter().map(|byte| byte ^ 0x5a).collect();
+        let sources = [(11, first), (22, second)];
+
+        let replay = |window_limit| {
+            let mut pool = ReadAheadPool::default();
+            let mut backing_reads = 0u64;
+            let mut backing_bytes = 0u64;
+            let mut reused = 0u64;
+            let mut prefetched = 0u64;
+            let mut abandoned = 0u64;
+            for piece in 0..REQUESTS_PER_ARCHIVE {
+                for file in [11, 22] {
+                    let source = &sources.iter().find(|(id, _)| *id == file).unwrap().1;
+                    let offset = piece * PIECE;
+                    let mut out = vec![0; PIECE];
+                    let (count, stats) = pool
+                        .read_with_limit(
+                            file,
+                            &mut out,
+                            offset as u64,
+                            window_limit,
+                            |buffer, at| {
+                                backing_reads += 1;
+                                let start = at as usize;
+                                let count = buffer.len().min(source.len().saturating_sub(start));
+                                buffer[..count].copy_from_slice(&source[start..start + count]);
+                                Ok(count)
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(count, PIECE);
+                    assert_eq!(out, source[offset..offset + PIECE]);
+                    backing_bytes += stats.bytes;
+                    reused += stats.reused;
+                    prefetched += stats.prefetched;
+                    abandoned += stats.abandoned;
+                }
+            }
+            (backing_reads, backing_bytes, reused, prefetched, abandoned)
+        };
+
+        let fixed = replay(ONE_READ_AHEAD_START);
+        let adaptive = replay(ONE_READ_AHEAD_BYTES);
+        assert_eq!(fixed, (34, 3 << 20, 1_966_080, 1_966_080, 0));
+        assert_eq!(adaptive, (18, 3 << 20, 2_555_904, 2_555_904, 0));
     }
 
     #[test]

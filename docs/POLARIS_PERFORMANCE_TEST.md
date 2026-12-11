@@ -61,6 +61,13 @@ bookkeeping, submit delay, worker-queue delay, and total service. Destination
 bookkeeping excludes the fill callback, so its cost is separate from reads
 and transforms. The parser accepts legacy rows and the extended schema.
 
+The per-worker archive read-ahead keeps history for two files, including when
+one file's current tail is empty. Each starts at 64 KiB; interleaved streams
+grow independently only after two prefetched windows are consumed, up to
+256 KiB per archive. A deterministic 32-request-per-archive fixture cut
+backing-read calls from 34 to 18 with the same 3 MiB read, an operation-count
+result that does not predict HDD latency or in-game load time.
+
 ## RX 580 reader and frame-pacing comparison
 
 From the repository root, set `DXC` to your installed PC `dxc.exe` and build
