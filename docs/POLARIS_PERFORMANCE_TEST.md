@@ -56,10 +56,13 @@ That connects an archive read to its page-list batch and the title's first
 status poll. `tools/old_wolf_report.py` summarizes request queue/read latency,
 archive hot spots, page-list changes, status visibility, xmem mapping costs,
 and frame intervals from `VICTORY_TIMELINE` Chrome traces. New request rows
-also record nanosecond permit wait, HDD read, zlib, BCPack, destination
+also record nanosecond direct-path permit wait, HDD read, zlib, BCPack, destination
 bookkeeping, submit delay, worker-queue delay, and total service. Destination
 bookkeeping excludes the fill callback, so its cost is separate from reads
-and transforms. The parser accepts legacy rows and the extended schema.
+and transforms. With `@dstorage_file_reads=1`, archive admission waits are
+included in worker-queue delay, and memory-source queue heads can still run
+while archive slots are full. The permit-wait column is retained for direct,
+non-scheduler reads. The parser accepts legacy rows and the extended schema.
 
 The per-worker archive read-ahead keeps history for two files, including when
 one file's current tail is empty. Each starts at 64 KiB; interleaved streams

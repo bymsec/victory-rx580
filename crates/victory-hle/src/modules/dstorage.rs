@@ -941,6 +941,9 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// In-flight file-backed jobs, tracked even when uncapped so live toggles
+    /// account for reads already in progress.
+    file_reads: usize,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -987,6 +990,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    file_read_slot: Option<FileReadSlot>,
 }
 
 // SAFETY: as for `Lane`.
@@ -1006,6 +1010,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    file_reads: 0,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -1097,12 +1102,13 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 /// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
 /// Unix epoch. Request rows also include destination/list addresses and page
 /// list hashes when `VICTORY_DSTORAGE_TRACE` is enabled. New rows append
-/// nanosecond stage timings when the log is enabled: permit wait, file read,
-/// zlib inflate, BCPack decode, and destination bookkeeping outside the fill
-/// callback. Enqueue and worker-queue durations are also appended precisely.
+/// nanosecond stage timings when the log is enabled: fallback permit wait,
+/// file read, zlib inflate, BCPack decode, and destination bookkeeping
+/// outside the fill callback. Scheduler admission waits are in queue delay.
 #[derive(Default)]
 struct RequestStages {
     enabled: bool,
+    file_read_slot: Option<FileReadSlot>,
     file_wait_ns: u64,
     file_read_ns: u64,
     inflate_ns: u64,
@@ -1239,7 +1245,10 @@ fn work(scheduler: &'static Scheduler) {
     let mut priority = None;
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(job) = lanes.start_with_limits(
+            Some(scheduler),
+            file_read_limit().map(|limit| limit.reads),
+        ) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -1251,8 +1260,10 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        let mut job = job;
         let mut stages = RequestStages {
             enabled: stream_log::on(),
+            file_read_slot: job.file_read_slot.take(),
             ..RequestStages::default()
         };
         let result = execute_with_stages(&job.request, &mut stages);
@@ -1263,6 +1274,9 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Error paths can exit before `read_into` consumes the slot. Release
+        // it before reacquiring `lanes`, which the slot's Drop also locks.
+        drop(stages.file_read_slot.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -1307,14 +1321,40 @@ impl Lanes {
         }
     }
 
+    /// Whether a lane head needs an archive-read permit.
+    fn file_reads_waiting(&self) -> bool {
+        self.lanes.values().any(|lane| {
+            lane.reads
+                .front()
+                .is_some_and(|(_, read)| request_reads_file(&read.request))
+        })
+    }
+
+    #[cfg(test)]
+    fn start(&mut self) -> Option<Job> {
+        self.start_with_limits(None, None)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). A different lane can
     /// use a free worker without consuming space reserved for the blocked read.
-    fn start(&mut self) -> Option<Job> {
+    /// When archive slots are full, memory-source requests can still run.
+    fn start_with_limits(
+        &mut self,
+        scheduler: Option<&'static Scheduler>,
+        max_file_reads: Option<usize>,
+    ) -> Option<Job> {
+        let allow_file_reads = max_file_reads.map_or(true, |limit| self.file_reads < limit);
+        if !allow_file_reads && self.file_reads_waiting() {
+            self.starved = true;
+        }
         let heads = || {
             self.lanes.iter().filter_map(|(&id, lane)| {
                 let (seq, read) = lane.reads.front()?;
+                if !allow_file_reads && request_reads_file(&read.request) {
+                    return None;
+                }
                 let class = lane.class;
                 let order = (self.clock[class], class, lane.clock, *seq, id);
                 Some((order, staging_bytes(&read.request)))
@@ -1333,6 +1373,14 @@ impl Lanes {
         let (seq, Read { request, note }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
+        let file_read_slot = if request_reads_file(&request) {
+            scheduler.map(|scheduler| {
+                self.file_reads += 1;
+                FileReadSlot(scheduler)
+            })
+        } else {
+            None
+        };
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         // A bypass consumes credit in its own class, but does not move the
         // global clock past the read still waiting for staging.
@@ -1346,6 +1394,7 @@ impl Lanes {
             request,
             note,
             staging,
+            file_read_slot,
         })
     }
 
@@ -1456,6 +1505,10 @@ fn staging_bytes(request: &Request) -> u64 {
     } else {
         0
     }
+}
+
+fn request_reads_file(request: &Request) -> bool {
+    request.options & MEMORY_SOURCE == 0
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -2098,6 +2151,7 @@ const READ_RETRIES: u32 = 8;
 /// intact whenever disabled.
 /// CREDITS: iceboerg00/larp-amd PR #323 (PotatoOfDoom, commit 40a2ad9, GPL-3).
 struct FileReadLimit {
+    reads: usize,
     available: Mutex<usize>,
     ready: Condvar,
 }
@@ -2123,6 +2177,20 @@ impl Drop for FileReadPermit<'_> {
     }
 }
 
+/// An archive read admitted by the scheduler; its release wakes workers that
+/// left file-backed requests queued at the configured concurrency limit.
+struct FileReadSlot(&'static Scheduler);
+
+impl Drop for FileReadSlot {
+    fn drop(&mut self) {
+        let mut lanes = self.0.lock();
+        lanes.file_reads -= 1;
+        if lanes.file_reads_waiting() {
+            self.0.work.notify_one();
+        }
+    }
+}
+
 fn file_read_limit() -> Option<&'static FileReadLimit> {
     #[cfg(windows)]
     if !victory_gpu::dstorage_file_reads_on() {
@@ -2143,6 +2211,7 @@ fn file_read_limit() -> Option<&'static FileReadLimit> {
                 .unwrap_or(1);
             tracing::info!(reads, "dstorage: concurrent archive reads limited (@dstorage_file_reads)");
             FileReadLimit {
+                reads,
                 available: Mutex::new(reads),
                 ready: Condvar::new(),
             }
@@ -2158,7 +2227,12 @@ fn read_into(request: &Request, out: &mut [u8], stages: &mut RequestStages) -> R
         return Ok(());
     }
     let wait_started = stages.begin();
-    let _permit = file_read_limit().map(FileReadLimit::acquire);
+    let _slot = stages.file_read_slot.take();
+    let _permit = if _slot.is_none() {
+        file_read_limit().map(FileReadLimit::acquire)
+    } else {
+        None
+    };
     if let Some(wait_started) = wait_started {
         let ns = wait_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         stages.file_wait_ns = stages.file_wait_ns.saturating_add(ns);
@@ -3200,6 +3274,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            file_reads: 0,
             starved: false,
             clock: [0; 3],
             now: 0,
@@ -3209,6 +3284,15 @@ mod tests {
             bcpack: Default::default(),
             since: None,
         }
+    }
+
+    fn test_scheduler() -> &'static Scheduler {
+        static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
+        SCHEDULER.get_or_init(|| Scheduler {
+            lanes: Mutex::new(lanes(STAGING)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        })
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -3292,6 +3376,79 @@ mod tests {
         assert_eq!((next.lane, next.staging), (0, 60));
         let later = l.start().unwrap();
         assert_eq!((later.lane, later.staging), (0, 0));
+    }
+
+    #[test]
+    fn archive_read_cap_keeps_workers_for_memory_requests() {
+        // Paired synthetic baseline: before admission control, two workers
+        // dequeue archive jobs and block at the one-read semaphore; the
+        // memory-source request remains queued and both staging buffers stay
+        // reserved.
+        let mut legacy = lanes(32);
+        legacy.lanes.insert(0, Lane::new(2, 64));
+        legacy.lanes.insert(1, Lane::new(-1, 64));
+        legacy.clock[0] = 100;
+        read(&mut legacy, 0, ZLIB, 16);
+        read(&mut legacy, 0, ZLIB, 16);
+        read(&mut legacy, 1, MEMORY_SOURCE, 16);
+        legacy.submit(0, false);
+        legacy.submit(1, false);
+        let old_first = legacy.start().unwrap();
+        let old_second = legacy.start().unwrap();
+        assert_eq!((old_first.lane, old_second.lane), (0, 0));
+        assert_eq!(legacy.staged, 32);
+        assert!(legacy.lanes[&1].reads.front().is_some());
+        legacy.finish(&old_first, Ok(()));
+        legacy.finish(&old_second, Ok(()));
+
+        let scheduler = test_scheduler();
+        let mut lanes = scheduler.lock();
+        lanes.staging = 32;
+        lanes.lanes.insert(0, Lane::new(2, 64));
+        lanes.lanes.insert(1, Lane::new(-1, 64));
+        lanes.clock[0] = 100;
+        read(&mut lanes, 0, ZLIB, 16);
+        read(&mut lanes, 0, ZLIB, 16);
+        read(&mut lanes, 1, MEMORY_SOURCE, 16);
+        lanes.submit(0, false);
+        lanes.submit(1, false);
+
+        let mut first = lanes.start_with_limits(Some(scheduler), Some(1)).unwrap();
+        assert_eq!(first.lane, 0);
+        assert_eq!(lanes.file_reads, 1);
+        assert_eq!(lanes.staged, 16);
+
+        let memory = lanes
+            .start_with_limits(Some(scheduler), Some(1))
+            .expect("a memory source can use the worker while archive reads are capped");
+        assert_eq!(memory.lane, 1);
+        assert!(memory.file_read_slot.is_none());
+        assert!(lanes.start_with_limits(Some(scheduler), Some(1)).is_none());
+        assert_eq!(
+            lanes.staged, 16,
+            "a queued archive read reserves no staging"
+        );
+        lanes.finish(&memory, Ok(()));
+        drop(lanes);
+
+        // A file slot releases the scheduler's admission counter and wakes
+        // workers. Drop it outside the lane lock because it reacquires it.
+        drop(first.file_read_slot.take());
+        let mut lanes = scheduler.lock();
+        assert_eq!(lanes.file_reads, 0);
+        // The first request can still be decoding while its read slot is
+        // reused; both compressed buffers fit in the bounded staging area.
+        let mut second = lanes.start_with_limits(Some(scheduler), Some(1)).unwrap();
+        assert_eq!(second.lane, 0);
+        assert_eq!(lanes.file_reads, 1);
+        assert_eq!(lanes.staged, 32);
+        drop(lanes);
+
+        drop(second.file_read_slot.take());
+        let mut lanes = scheduler.lock();
+        lanes.finish(&first, Ok(()));
+        lanes.finish(&second, Ok(()));
+        assert_eq!(lanes.file_reads, 0);
     }
 
     #[test]

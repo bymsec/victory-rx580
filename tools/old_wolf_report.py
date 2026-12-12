@@ -218,9 +218,13 @@ def report_run(label: str, path: Path) -> None:
     measured = [r for r in requests if r.service_ns]
     if measured:
         print("  precise request stages (p50 / p95 / max):")
-        for label, field in (("file-permit wait", "file_wait_ns"), ("file read", "file_read_ns"),
-                             ("zlib inflate", "inflate_ns"), ("BCPack decode", "bcpack_ns"),
-                             ("destination bookkeeping", "destination_ns")):
+        for label, field in (
+            ("direct-path permit wait", "file_wait_ns"),
+            ("file read", "file_read_ns"),
+            ("zlib inflate", "inflate_ns"),
+            ("BCPack decode", "bcpack_ns"),
+            ("destination bookkeeping", "destination_ns"),
+        ):
             print(f"    {label}: {ms_stats(getattr(r, field) / 1e6 for r in measured)}")
         print(f"    precise submit delay: {ms_stats(r.submit_delay_ns / 1e6 for r in measured)}")
         print(f"    precise worker queue: {ms_stats(r.queue_delay_ns / 1e6 for r in measured)}")
