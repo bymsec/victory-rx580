@@ -34,6 +34,26 @@ scratch buffers up to 1 MiB; one-off larger requests are temporary and do not
 raise the retained per-worker buffer budget. Memory-backed inputs remain
 borrowed directly from the title.
 
+## Low-physical-RAM profile
+
+Host residency protection now enables itself by default when Windows reports
+20 GiB or less of physical RAM. This covers 16 GB systems whose page file leaves
+plenty of commit available while physical memory is nearly exhausted. Set
+`VICTORY_RESIDENCY=0` to opt out or `VICTORY_RESIDENCY=1` to force it on another
+host. The runtime logs whether the decision was automatic.
+
+On the automatic small-RAM profile, speculative texture staging keeps 1 GiB
+of physical RAM free before committing a new staging block. Existing pool
+space can still be reused; required texture work and uploads already in flight
+are not rejected by this reserve. `VICTORY_STAGING_RAM_RESERVE_MB` overrides
+the reserve, including `0` to disable it. Pressure limits keep their existing
+hysteresis and visible resources remain eligible for retries.
+
+For a diagnostic capture, set `VICTORY_RAM_CENSUS=1`; the report samples
+process, pipeline, texture, staging, buffer and VRAM categories every ten
+seconds. It adds logging and should be enabled consistently in comparisons.
+The separate `VICTORY_STAGING_LIMITS` experiment remains opt-in.
+
 Pipeline boot warming and known compute-pipeline reuse remain in place. The
 Polaris mesh fallback and staging changes are also included in this branch.
 To collect more evidence about missing objects, enable
