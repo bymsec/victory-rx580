@@ -1,10 +1,12 @@
 //! Host-memory admission for speculative texture work and reusable upload storage.
 //!
 //! From upstream (641835a4, fabb872a, c64fc9b4, 08e4574d, e94d277a; the
-//! values of the last). Only with `VICTORY_RESIDENCY=1` ([`on`]): the memory
-//! of the system is then asked once a second; below 3 GiB of free RAM or 4 GiB
-//! of commit (out again above 5 / 6) texture prefetch is limited to 64 MiB a
-//! frame and idle scratch and staging blocks are let go; below 1.5 GiB of
+//! values of the last). Enabled by default on hosts with <= 20 GiB physical
+//! RAM; `VICTORY_RESIDENCY=0` opts out and `=1` enables it on any host. When
+//! enabled, pressure is refreshed once per second; staging headroom is sampled
+//! during texture sweeps. Below 3 GiB free RAM or 4 GiB commit (recovering
+//! above 5 / 6), texture prefetch is limited to 64 MiB a frame and idle scratch
+//! and staging blocks are let go; below 1.5 GiB
 //! commit to 16 MiB; the texture pass stops below 512 MiB of commit, new
 //! staging blocks for textures picked by index below 1 GiB. With 32 GiB of RAM
 //! or less (or `VICTORY_RESIDENCY_LIMITED=1`) the budgets of a smaller PC.
@@ -16,10 +18,28 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 const MIB: u64 = 1 << 20;
 
-/// `VICTORY_RESIDENCY=1`: the memory budgets of this module (off by default).
+/// Enable memory budgets explicitly, or automatically on <=20 GiB hosts.
+/// The environment variable remains authoritative: `0` opts out and `1`
+/// forces the policy on.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let small = small_host_ram();
+        let override_value = std::env::var_os("VICTORY_RESIDENCY");
+        let forced = override_value.as_ref().map(|v| v == "1");
+        let enabled = residency_enabled_for(forced, small);
+        tracing::info!(
+            enabled,
+            automatic = override_value.is_none(),
+            small_host_ram = small,
+            "host memory residency policy"
+        );
+        enabled
+    })
+}
+
+fn residency_enabled_for(forced: Option<bool>, small_host: bool) -> bool {
+    forced.unwrap_or(small_host)
 }
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
@@ -80,21 +100,38 @@ fn sample_commit(now: u64) -> u64 {
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
 
-/// Minimum free physical RAM left by speculative texture staging buffer growth
-/// (`VICTORY_STAGING_RAM_RESERVE_MB`; env-only, default `0` = disabled).
-/// Ported from Echidna `0759650` (prevents pagefile thrashing on 16 GB PCs).
+/// Minimum free physical RAM left by speculative texture staging buffer growth.
+/// An explicit `VICTORY_STAGING_RAM_RESERVE_MB` wins; otherwise the small-RAM
+/// profile keeps 1 GiB free before committing another speculative staging block.
+/// Reusing already committed pool space and required uploads are unaffected.
 fn physical_reserve() -> u64 {
     static RESERVE: OnceLock<u64> = OnceLock::new();
     *RESERVE.get_or_init(|| {
-        let bytes = std::env::var("VICTORY_STAGING_RAM_RESERVE_MB")
+        let configured = std::env::var("VICTORY_STAGING_RAM_RESERVE_MB")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(0, |mb| mb.saturating_mul(MIB));
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let automatic = configured.is_none() && on() && small_host_ram();
+        let bytes = staging_reserve_bytes(configured, automatic);
         if bytes > 0 {
-            tracing::info!(mb = bytes / MIB, "texture staging physical RAM reserve active (VICTORY_STAGING_RAM_RESERVE_MB)");
+            tracing::info!(
+                mb = bytes / MIB,
+                automatic,
+                "texture staging physical RAM reserve active"
+            );
         }
         bytes
     })
+}
+
+fn staging_reserve_bytes(configured_mib: Option<u64>, small_profile: bool) -> u64 {
+    configured_mib.map_or_else(
+        || if small_profile { GIB } else { 0 },
+        |mb| mb.saturating_mul(MIB),
+    )
+}
+
+fn has_physical_growth_reserve(available: u64, reserve: u64) -> bool {
+    reserve == 0 || available >= reserve
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -181,7 +218,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if on() && !has_growth_reserve(commit, bake) {
         return false;
     }
-    reserve == 0 || AVAILABLE_PHYSICAL.load(Ordering::Relaxed) >= reserve
+    has_physical_growth_reserve(AVAILABLE_PHYSICAL.load(Ordering::Relaxed), reserve)
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -196,7 +233,11 @@ pub(crate) fn limited_host_ram() -> bool {
 /// around 1–2.5 GiB while GTA 6 runs, even with plenty of page-file commit headroom.
 fn small_host_ram() -> bool {
     static SMALL: OnceLock<bool> = OnceLock::new();
-    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB))
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| small_host_ram_for(s.ullTotalPhys)))
+}
+
+fn small_host_ram_for(total_physical: u64) -> bool {
+    total_physical <= 20 * GIB
 }
 
 fn next_pressure_for(was: bool, physical: u64, commit: u64, small_ram: bool) -> bool {
@@ -400,5 +441,32 @@ mod tests {
         assert!(!drop_vram_keep_on_pressure(false, true));
         assert!(!drop_vram_keep_on_pressure(true, false));
         assert!(drop_vram_keep_on_pressure(true, true));
+    }
+
+    #[test]
+    fn small_ram_profile_keeps_speculative_staging_headroom() {
+        assert!(small_host_ram_for(16 * GIB));
+        assert!(small_host_ram_for(20 * GIB));
+        assert!(!small_host_ram_for(20 * GIB + 1));
+        assert!(residency_enabled_for(None, true));
+        assert!(!residency_enabled_for(Some(false), true));
+        assert!(residency_enabled_for(Some(true), false));
+        assert_eq!(staging_reserve_bytes(None, true), GIB);
+        assert_eq!(staging_reserve_bytes(None, false), 0);
+    }
+
+    #[test]
+    fn explicit_staging_reserve_overrides_the_small_ram_default() {
+        assert_eq!(staging_reserve_bytes(Some(0), true), 0);
+        assert_eq!(staging_reserve_bytes(Some(512), true), 512 * MIB);
+        assert_eq!(staging_reserve_bytes(Some(u64::MAX), true), u64::MAX);
+    }
+
+    #[test]
+    fn speculative_staging_observes_the_physical_headroom_floor() {
+        let reserve = staging_reserve_bytes(None, true);
+        assert!(!has_physical_growth_reserve(reserve - 1, reserve));
+        assert!(has_physical_growth_reserve(reserve, reserve));
+        assert!(has_physical_growth_reserve(0, 0));
     }
 }

@@ -346,16 +346,14 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// The remaining unknown device method, slot 0x1c8 (graphics pipeline
+/// deserialization). The title calls it at `title+0x2477578` as `(this,
+/// description, interface id, out)`, asks for `ID3D12PipelineState`, and on
+/// success draws with the returned object. The console packet layout is not
+/// decoded yet, so it returns `E_NOTIMPL` and leaves `out` null; the bounded
+/// opt-in trace records safe samples to support a correct implementation.
+/// Returning `S_OK` without making the pipeline would hand the title whatever
+/// its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -369,25 +367,44 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE.get_or_init(|| {
+        std::env::var_os("VICTORY_GRAPHICS_PSO_TRACE").is_some_and(|v| v == "1")
+    });
+    if SLOT == 0x1c8 {
+        let capture = graphics_pso_capture_enabled();
+        if log_unknown_pipeline_call(calls, trace) || (capture && calls <= GRAPHICS_PSO_CAPTURE_CALLS) {
+            #[cfg(windows)]
+            let description = read_graphics_pipeline_description(desc);
+            #[cfg(not(windows))]
+            let description = None;
+            tracing::warn!(
+                slot = format_args!("{:#x}", SLOT),
+                calls,
+                description = ?description,
+                "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            );
+            #[cfg(windows)]
+            if capture {
+                if let Some(description) = description {
+                    capture_graphics_pipeline(calls, &description);
+                }
+            }
+        }
+    } else if log_unknown_pipeline_call(calls, trace) {
+        // Keep the compute slot's existing bounded sample (sixteen 64-bit
+        // words); its descriptor has a different layout from graphics.
         #[cfg(windows)]
         let words = |at: usize| -> Option<Vec<u64>> {
             let mut bytes = [0u8; 128];
             (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
+                bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect()
             })
         };
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
+        let first = description.as_ref().and_then(|w| words(w[0] as usize));
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
@@ -397,6 +414,201 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// The confirmed x64 console descriptor: root signature, packet and pipeline
+/// metadata, then code and metadata pointer/size pairs for PS, VS, GS, ES, HS,
+/// LS and FS. Keep this a diagnostic decoder only until a real packet has
+/// been captured and its render state translated.
+const GRAPHICS_PSO_DESCRIPTION_WORDS: usize = 33;
+const GRAPHICS_PSO_CAPTURE_CALLS: u32 = 8;
+const GRAPHICS_PSO_CAPTURE_PACKET_LIMIT: usize = 4 << 20;
+const GRAPHICS_PSO_CAPTURE_CODE_LIMIT: usize = 4 << 20;
+const GRAPHICS_PSO_CAPTURE_METADATA_LIMIT: usize = 1 << 20;
+const GRAPHICS_PSO_CAPTURE_TOTAL_LIMIT: usize = 32 << 20;
+
+fn graphics_pso_capture_call_allowed(calls: u32) -> bool {
+    calls <= GRAPHICS_PSO_CAPTURE_CALLS
+}
+
+fn graphics_pso_blob_allowed(address: u64, bytes: usize, per_blob_limit: usize, written: usize) -> bool {
+    address != 0
+        && bytes != 0
+        && bytes <= per_blob_limit
+        && bytes <= GRAPHICS_PSO_CAPTURE_TOTAL_LIMIT.saturating_sub(written)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GraphicsShaderDescription {
+    code: u64,
+    code_bytes: u64,
+    metadata: u64,
+    metadata_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GraphicsPipelineDescription {
+    root_signature: u64,
+    packet: u64,
+    packet_bytes: u64,
+    metadata: u64,
+    metadata_bytes: u64,
+    shaders: [GraphicsShaderDescription; 7],
+}
+
+fn decode_graphics_pipeline_description(words: &[u64; GRAPHICS_PSO_DESCRIPTION_WORDS]) -> GraphicsPipelineDescription {
+    GraphicsPipelineDescription {
+        root_signature: words[0],
+        packet: words[1],
+        packet_bytes: words[2],
+        metadata: words[3],
+        metadata_bytes: words[4],
+        shaders: std::array::from_fn(|stage| {
+            let word = 5 + stage * 4;
+            GraphicsShaderDescription {
+                code: words[word],
+                code_bytes: words[word + 1],
+                metadata: words[word + 2],
+                metadata_bytes: words[word + 3],
+            }
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn read_graphics_pipeline_description(desc: *const u8) -> Option<GraphicsPipelineDescription> {
+    let mut bytes = [0u8; GRAPHICS_PSO_DESCRIPTION_WORDS * 8];
+    if desc.is_null() || !crate::host::read_into(desc, &mut bytes) {
+        return None;
+    }
+    let words = std::array::from_fn(|word| {
+        let at = word * 8;
+        u64::from_le_bytes([
+            bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3],
+            bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7],
+        ])
+    });
+    Some(decode_graphics_pipeline_description(&words))
+}
+
+fn graphics_pso_capture_enabled() -> bool {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var_os("VICTORY_GRAPHICS_PSO_CAPTURE_DIR")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    }).is_some()
+}
+
+#[cfg(windows)]
+fn capture_graphics_pipeline(calls: u32, description: &GraphicsPipelineDescription) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::sync::Mutex;
+
+    struct Budget {
+        directory: std::path::PathBuf,
+        written: usize,
+    }
+    static BUDGET: std::sync::OnceLock<Option<Mutex<Budget>>> = std::sync::OnceLock::new();
+    let Some(budget) = BUDGET.get_or_init(|| {
+        std::env::var_os("VICTORY_GRAPHICS_PSO_CAPTURE_DIR")
+            .filter(|path| !path.is_empty())
+            .map(|path| Mutex::new(Budget { directory: path.into(), written: 0 }))
+    }).as_ref() else {
+        return;
+    };
+    if !graphics_pso_capture_call_allowed(calls) {
+        return;
+    }
+    let mut budget = budget.lock().unwrap_or_else(|e| e.into_inner());
+    let directory = budget.directory.join(format!("graphics-pso-{calls:04}"));
+    let mut report = format!("root_signature={:#x}\npacket={:#x} {} bytes\npipeline_metadata={:#x} {} bytes\n",
+        description.root_signature, description.packet, description.packet_bytes,
+        description.metadata, description.metadata_bytes);
+    let _ = std::fs::create_dir_all(&directory);
+    capture_graphics_pso_blob(
+        &directory, "packet.bin", description.packet, description.packet_bytes,
+        GRAPHICS_PSO_CAPTURE_PACKET_LIMIT, &mut budget.written, &mut report,
+    );
+    capture_graphics_pso_blob(
+        &directory, "pipeline-metadata.bin", description.metadata, description.metadata_bytes,
+        GRAPHICS_PSO_CAPTURE_METADATA_LIMIT, &mut budget.written, &mut report,
+    );
+    for (stage, shader) in ["ps", "vs", "gs", "es", "hs", "ls", "fs"].into_iter().zip(description.shaders) {
+        let _ = writeln!(report, "{stage}_code={:#x} {} bytes", shader.code, shader.code_bytes);
+        capture_graphics_pso_blob(
+            &directory, &format!("{stage}-code.bin"), shader.code, shader.code_bytes,
+            GRAPHICS_PSO_CAPTURE_CODE_LIMIT, &mut budget.written, &mut report,
+        );
+        capture_graphics_pso_blob(
+            &directory, &format!("{stage}-metadata.bin"), shader.metadata, shader.metadata_bytes,
+            GRAPHICS_PSO_CAPTURE_METADATA_LIMIT, &mut budget.written, &mut report,
+        );
+    }
+    let path = directory.join("description.txt");
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(report.as_bytes()) {
+                tracing::warn!(%error, path = %path.display(), "graphics PSO diagnostic report could not be written");
+            }
+        }
+        Err(error) => tracing::warn!(%error, path = %path.display(), "graphics PSO diagnostic report could not be created"),
+    }
+}
+
+#[cfg(windows)]
+fn capture_graphics_pso_blob(
+    directory: &std::path::Path,
+    name: &str,
+    address: u64,
+    bytes: u64,
+    per_blob_limit: usize,
+    total: &mut usize,
+    report: &mut String,
+) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let Ok(bytes) = usize::try_from(bytes) else {
+        let _ = writeln!(report, "{name}: skipped (size does not fit this process)");
+        return;
+    };
+    if bytes == 0 {
+        let _ = writeln!(report, "{name}: empty");
+        return;
+    }
+    if !graphics_pso_blob_allowed(address, bytes, per_blob_limit, *total) {
+        let _ = writeln!(report, "{name}: skipped (null pointer or capture size limit)");
+        return;
+    }
+    let mut data = vec![0; bytes];
+    if !crate::host::read_into(address as *const u8, &mut data) {
+        let _ = writeln!(report, "{name}: skipped (title memory was not readable)");
+        return;
+    }
+    let path = directory.join(name);
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => match file.write_all(&data) {
+            Ok(()) => {
+                *total += bytes;
+                let _ = writeln!(report, "{name}: captured {bytes} bytes");
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                let _ = writeln!(report, "{name}: write failed ({error})");
+            }
+        },
+        Err(error) => {
+            let _ = writeln!(report, "{name}: create failed ({error})");
+        }
+    }
+}
+
+/// Keep normal logs sparse; an opt-in short capture retains the first 64
+/// descriptions per method without allowing a bad title loop to flood logs.
+fn log_unknown_pipeline_call(calls: u32, trace: bool) -> bool {
+    calls <= 4 || calls.is_power_of_two() || (trace && calls <= 64)
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -452,7 +664,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = pipeline::deserialize::compute as *const (); // 0x218 DeserializeComputePipelineStateX
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -477,6 +689,44 @@ static FUNCTIONS: Table<160> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn graphics_pipeline_trace_is_bounded_and_keeps_default_samples() {
+        assert!(log_unknown_pipeline_call(1, false));
+        assert!(log_unknown_pipeline_call(8, false));
+        assert!(!log_unknown_pipeline_call(7, false));
+        assert!(log_unknown_pipeline_call(64, true));
+        assert!(!log_unknown_pipeline_call(65, true));
+    }
+
+    #[test]
+    fn graphics_pipeline_description_decodes_the_full_x64_layout() {
+        assert_eq!(GRAPHICS_PSO_DESCRIPTION_WORDS * 8, 264);
+        let words = std::array::from_fn(|word| 0x1000 + word as u64);
+        let decoded = decode_graphics_pipeline_description(&words);
+        assert_eq!(decoded.root_signature, 0x1000);
+        assert_eq!((decoded.packet, decoded.packet_bytes), (0x1001, 0x1002));
+        assert_eq!((decoded.metadata, decoded.metadata_bytes), (0x1003, 0x1004));
+        assert_eq!(decoded.shaders[0], GraphicsShaderDescription {
+            code: 0x1005, code_bytes: 0x1006, metadata: 0x1007, metadata_bytes: 0x1008,
+        });
+        assert_eq!(decoded.shaders[6], GraphicsShaderDescription {
+            code: 0x101d, code_bytes: 0x101e, metadata: 0x101f, metadata_bytes: 0x1020,
+        });
+    }
+
+    #[test]
+    fn graphics_pipeline_capture_has_strict_per_blob_and_total_limits() {
+        assert!(graphics_pso_capture_call_allowed(1));
+        assert!(graphics_pso_capture_call_allowed(8));
+        assert!(!graphics_pso_capture_call_allowed(9));
+        assert!(graphics_pso_blob_allowed(1, GRAPHICS_PSO_CAPTURE_PACKET_LIMIT, GRAPHICS_PSO_CAPTURE_PACKET_LIMIT, 0));
+        assert!(!graphics_pso_blob_allowed(1, GRAPHICS_PSO_CAPTURE_PACKET_LIMIT + 1, GRAPHICS_PSO_CAPTURE_PACKET_LIMIT, 0));
+        assert!(graphics_pso_blob_allowed(1, 1, GRAPHICS_PSO_CAPTURE_CODE_LIMIT, GRAPHICS_PSO_CAPTURE_TOTAL_LIMIT - 1));
+        assert!(!graphics_pso_blob_allowed(1, 2, GRAPHICS_PSO_CAPTURE_CODE_LIMIT, GRAPHICS_PSO_CAPTURE_TOTAL_LIMIT - 1));
+        assert!(!graphics_pso_blob_allowed(0, 1, GRAPHICS_PSO_CAPTURE_CODE_LIMIT, 0));
+        assert!(!graphics_pso_blob_allowed(1, 0, GRAPHICS_PSO_CAPTURE_CODE_LIMIT, 0));
+    }
 
     fn create_as(iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;
@@ -513,6 +763,21 @@ mod tests {
         // A Device8 method we have not written fails without crashing.
         let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
         assert_eq!(missing(), E_NOTIMPL);
+    }
+
+    #[test]
+    fn compute_pipeline_deserialization_slot_uses_the_guarded_handler() {
+        type Deserialize = extern "system" fn(
+            This,
+            *const pipeline::deserialize::ComputeParts,
+            *const Iid,
+            *mut This,
+        ) -> HRESULT;
+        let method = slot::<Deserialize>(device(), 0x218);
+        assert_eq!(
+            method as *const (),
+            pipeline::deserialize::compute as *const ()
+        );
     }
 
     /// A device child, and the DXGI device, hand out the device as any

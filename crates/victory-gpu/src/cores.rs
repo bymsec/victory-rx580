@@ -627,9 +627,10 @@ impl Priority {
     }
 }
 
-/// CPU-count-derived worker thread profile (`VICTORY_CPU_PROFILE=1`; env-only,
-/// default OFF). Any explicit `VICTORY_*_THREADS` / `VICTORY_DSTORAGE_WORKERS`
-/// env var still overrides its respective field.
+/// CPU-count-derived worker thread profile (`VICTORY_CPU_PROFILE=1` or the
+/// balanced `VICTORY_POLARIS_PERF=1` profile; default OFF). An explicit
+/// `VICTORY_CPU_PROFILE=0|1` and any `VICTORY_*_THREADS` /
+/// `VICTORY_DSTORAGE_WORKERS` env var still overrides its respective field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuProfile {
     pub cpus: usize,
@@ -716,23 +717,31 @@ impl CpuProfile {
     }
 }
 
-/// Returns the active [`CpuProfile`] when `VICTORY_CPU_PROFILE=1` is set, or
-/// automatically on `<= 4` logical-CPU machines (e.g. 4c/4t i5-4570) unless
-/// `VICTORY_CPU_PROFILE=0` disables it. Leaves 6+ thread stock defaults unchanged.
+/// Returns the active [`CpuProfile`] when `VICTORY_CPU_PROFILE=1` or
+/// `VICTORY_POLARIS_PERF=1` is set, or automatically on `<= 4` logical-CPU
+/// machines (e.g. 4c/4t i5-4570) unless `VICTORY_CPU_PROFILE=0` disables it.
+/// Leaves 6+ thread stock defaults unchanged otherwise.
 pub fn cpu_profile() -> Option<CpuProfile> {
     static PROFILE: std::sync::OnceLock<Option<CpuProfile>> = std::sync::OnceLock::new();
     *PROFILE.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
-        let on = match std::env::var("VICTORY_CPU_PROFILE").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => cpus <= 4,
-        };
+        let raw = std::env::var("VICTORY_CPU_PROFILE").ok();
+        let explicit = parse_cpu_profile_override(raw.as_deref());
+        let polaris = crate::polaris_performance_profile();
+        let on = resolve_cpu_profile(explicit, cpus, polaris);
         if !on {
             return None;
         }
         let p = CpuProfile::for_cpus(cpus);
+        let source = if explicit.is_some() {
+            "VICTORY_CPU_PROFILE"
+        } else if polaris {
+            "VICTORY_POLARIS_PERF"
+        } else {
+            "four-core default"
+        };
         tracing::info!(
+            source,
             cpus = p.cpus,
             thin = p.thin,
             land = p.land,
@@ -742,10 +751,22 @@ pub fn cpu_profile() -> Option<CpuProfile> {
             view_records = p.view_records,
             view_make = p.view_make,
             dstorage = p.dstorage,
-            "CPU-count thread profile active (VICTORY_CPU_PROFILE)"
+            "CPU-count thread profile active"
         );
         Some(p)
     })
+}
+
+fn resolve_cpu_profile(explicit: Option<bool>, cpus: usize, polaris: bool) -> bool {
+    explicit.unwrap_or(cpus <= 4 || polaris)
+}
+
+fn parse_cpu_profile_override(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -819,5 +840,15 @@ mod tests {
         assert_eq!((p16.thin, p16.land, p16.map, p16.wide, p16.under, p16.view_records, p16.view_make, p16.dstorage), (8, 3, 8, 4, 6, 6, 4, 8));
         let p24 = CpuProfile::for_cpus(24);
         assert_eq!((p24.thin, p24.land, p24.map, p24.wide, p24.under, p24.view_records, p24.view_make, p24.dstorage), (8, 4, 8, 6, 6, 6, 4, 8));
+    }
+
+    #[test]
+    fn integrated_profile_is_opt_in_and_cpu_override_wins() {
+        assert!(!resolve_cpu_profile(None, 12, false));
+        assert!(resolve_cpu_profile(None, 12, true));
+        assert!(!resolve_cpu_profile(Some(false), 12, true));
+        assert!(resolve_cpu_profile(Some(true), 12, false));
+        assert!(resolve_cpu_profile(None, 4, false));
+        assert_eq!(parse_cpu_profile_override(Some("invalid")), None);
     }
 }

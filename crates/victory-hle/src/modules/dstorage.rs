@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -315,6 +314,8 @@ impl Io {
 /// A file as the workers read it: the handle the title opened, and those
 /// made from it when a worker first reads.
 struct Files {
+    /// Distinguishes this open file from a later file that reuses its handle.
+    id: u64,
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
@@ -324,27 +325,47 @@ fn worker_count() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         let asked = std::env::var("VICTORY_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        asked
-            .unwrap_or_else(|| {
-                #[cfg(windows)]
-                if let Some(p) = victory_gpu::cpu_profile() {
-                    return p.dstorage;
-                }
-                std::thread::available_parallelism().map_or(4, |n| n.get())
-            })
-            .clamp(1, 32)
+        #[cfg(windows)]
+        let profiled = victory_gpu::cpu_profile().map(|p| p.dstorage);
+        #[cfg(not(windows))]
+        let profiled = None;
+        let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let polaris = victory_gpu::polaris_performance_profile();
+        resolve_worker_count(asked, profiled, available, polaris)
     })
+}
+
+/// Use a small HDD-friendly worker pool in the integrated profile: several
+/// reads can progress together without turning a seek-heavy disk into a
+/// twelve-reader queue. Explicit worker counts remain authoritative.
+fn resolve_worker_count(
+    asked: Option<usize>,
+    profiled: Option<usize>,
+    available: usize,
+    polaris: bool,
+) -> usize {
+    let workers = asked.unwrap_or_else(|| {
+        let count = profiled.unwrap_or(available);
+        if polaris { count.min(4) } else { count }
+    });
+    workers.clamp(1, 32)
 }
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let workers = worker_count();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            first,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+            io,
+        }
     }
 
     #[cfg(test)]
@@ -365,14 +386,291 @@ impl Files {
             n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
         };
         let start = std::time::Instant::now();
-        let read = match (other, self.io) {
-            (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
-            (Some(file), Io::Direct) => read_direct(file, out, offset),
-            (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
+        let (read, stats) = match (other, self.io) {
+            (Some(file), Io::Overlapped) => {
+                let read = read_overlapped(file, out, offset);
+                let stats = ReadStats::from_result(&read);
+                (read, stats)
+            }
+            (Some(file), Io::Direct) => {
+                let read = read_direct(file, out, offset);
+                let stats = ReadStats::from_result(&read);
+                (read, stats)
+            }
+            (file, Io::One | Io::Handles) => {
+                let file = file.unwrap_or(&self.first);
+                let read = FILE_READ_AHEAD.with_borrow_mut(|pool| {
+                    pool.read(self.id, out, offset, |buffer, at| file.seek_read(buffer, at))
+                });
+                match read {
+                    Ok((bytes, stats)) => (Ok(bytes), stats),
+                    Err(error) => (Err(error), ReadStats::default()),
+                }
+            }
+            (file, _) => {
+                let read = file.unwrap_or(&self.first).seek_read(out, offset);
+                let stats = ReadStats::from_result(&read);
+                (read, stats)
+            }
         };
-        io_stats::note(start, read.as_ref().map_or(0, |n| *n), self.io);
+        io_stats::note(start, stats, self.io);
         read
     }
+}
+
+/// Read ahead only after this worker has proved that requests from the same
+/// archive are contiguous. This keeps random HDD reads unchanged while
+/// amortizing seeks across packed runs of adjacent archive entries in both
+/// single-handle and per-worker-handle modes.
+const ONE_READ_AHEAD_BYTES: usize = 256 << 10;
+const ONE_READ_AHEAD_START: usize = 64 << 10;
+const ONE_READ_AHEAD_MAX_REQUEST: usize = 1 << 20;
+const READ_AHEAD_ARCHIVES_PER_WORKER: usize = 2;
+
+#[derive(Default)]
+struct OneReadAhead {
+    file: u64,
+    next: u64,
+    valid: bool,
+    window: usize,
+    cache_at: u64,
+    cache_pos: usize,
+    cache_end: usize,
+    consumed_windows: u8,
+    buffer: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReadStats {
+    calls: u64,
+    bytes: u64,
+    prefetched: u64,
+    reused: u64,
+    abandoned: u64,
+}
+
+impl ReadStats {
+    fn from_result(read: &std::io::Result<usize>) -> ReadStats {
+        read.as_ref().map_or_else(
+            |_| ReadStats::default(),
+            |&bytes| ReadStats {
+                calls: 1,
+                bytes: bytes as u64,
+                ..ReadStats::default()
+            },
+        )
+    }
+}
+
+thread_local! {
+    /// Keep independent bounded windows for two interleaved archives per
+    /// worker. This avoids throwing away useful HDD read-ahead when adjacent
+    /// asset streams alternate between archive files, without a shared lock.
+    static FILE_READ_AHEAD: std::cell::RefCell<ReadAheadPool> = std::cell::RefCell::new(ReadAheadPool::default());
+}
+
+#[derive(Default)]
+struct ReadAheadEntry {
+    last_used: u64,
+    ahead: OneReadAhead,
+}
+
+#[derive(Default)]
+struct ReadAheadPool {
+    entries: [ReadAheadEntry; READ_AHEAD_ARCHIVES_PER_WORKER],
+    len: usize,
+    clock: u64,
+}
+
+impl ReadAheadPool {
+    fn read(
+        &mut self,
+        file: u64,
+        out: &mut [u8],
+        offset: u64,
+        read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    ) -> std::io::Result<(usize, ReadStats)> {
+        self.read_with_limit(file, out, offset, ONE_READ_AHEAD_BYTES, read)
+    }
+
+    fn read_with_limit(
+        &mut self,
+        file: u64,
+        out: &mut [u8],
+        offset: u64,
+        window_limit: usize,
+        read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    ) -> std::io::Result<(usize, ReadStats)> {
+        let index = if let Some(index) = self.entries[..self.len]
+            .iter()
+            .position(|entry| entry.ahead.file == file)
+        {
+            index
+        } else if self.len < READ_AHEAD_ARCHIVES_PER_WORKER {
+            // Preserve a completed archive's next offset while there is still
+            // an unused slot; another stream may alternate back immediately.
+            let index = self.len;
+            self.len += 1;
+            index
+        } else if let Some(index) = self.entries[..self.len]
+            .iter()
+            .position(|entry| !entry.ahead.valid || entry.ahead.cache_pos == entry.ahead.cache_end)
+        {
+            index
+        } else {
+            self.entries[..self.len]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map_or(0, |(index, _)| index)
+        };
+        self.clock = self.clock.wrapping_add(1);
+        self.entries[index].last_used = self.clock;
+        // Each archive starts at 64 KiB. A single stream grows after a full
+        // window is consumed; interleaved streams require two full windows
+        // before growing, avoiding extra speculative reads on short bursts.
+        let grow_after = if self.len == 1 { 1 } else { 2 };
+        read_one_ahead_with_limit(
+            &mut self.entries[index].ahead,
+            file,
+            out,
+            offset,
+            window_limit,
+            grow_after,
+            read,
+        )
+    }
+}
+
+/// Serves a contiguous run from one host read, holding at most one bounded
+/// tail for the next calls. `read` is supplied separately so the cache policy
+/// can be tested without a real disk or a game archive.
+#[cfg(test)]
+fn read_one_ahead(
+    ahead: &mut OneReadAhead,
+    file: u64,
+    out: &mut [u8],
+    offset: u64,
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> std::io::Result<(usize, ReadStats)> {
+    read_one_ahead_with_limit(ahead, file, out, offset, ONE_READ_AHEAD_BYTES, 1, read)
+}
+
+fn read_one_ahead_with_limit(
+    ahead: &mut OneReadAhead,
+    file: u64,
+    out: &mut [u8],
+    offset: u64,
+    window_limit: usize,
+    grow_after: u8,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> std::io::Result<(usize, ReadStats)> {
+    if out.is_empty() {
+        return Ok((0, ReadStats::default()));
+    }
+    let window_limit = window_limit.max(ONE_READ_AHEAD_START);
+
+    let sequential = ahead.valid && ahead.file == file && ahead.next == offset;
+    let mut abandoned = 0;
+    if !sequential {
+        abandoned = ahead.cache_end.saturating_sub(ahead.cache_pos) as u64;
+        ahead.cache_pos = 0;
+        ahead.cache_end = 0;
+        ahead.window = 0;
+        ahead.consumed_windows = 0;
+    } else {
+        ahead.window = ahead.window.min(window_limit);
+    }
+
+    let mut copied = 0usize;
+    let cache_at = ahead.cache_at.saturating_add(ahead.cache_pos as u64);
+    if sequential && ahead.cache_pos < ahead.cache_end && cache_at == offset {
+        copied = out.len().min(ahead.cache_end - ahead.cache_pos);
+        out[..copied].copy_from_slice(&ahead.buffer[ahead.cache_pos..ahead.cache_pos + copied]);
+        ahead.cache_pos += copied;
+        if ahead.cache_pos == ahead.cache_end {
+            ahead.cache_pos = 0;
+            ahead.cache_end = 0;
+            if ahead.window == 0 {
+                ahead.window = ONE_READ_AHEAD_START.min(window_limit);
+            } else {
+                ahead.consumed_windows = ahead.consumed_windows.saturating_add(1);
+                if ahead.consumed_windows >= grow_after.max(1) {
+                    ahead.consumed_windows = 0;
+                    ahead.window = ahead.window.saturating_mul(2).min(window_limit);
+                }
+            }
+        }
+    }
+    if copied == out.len() {
+        ahead.next = offset.saturating_add(copied as u64);
+        return Ok((
+            copied,
+            ReadStats {
+                reused: copied as u64,
+                abandoned,
+                ..ReadStats::default()
+            },
+        ));
+    }
+
+    let at = offset.saturating_add(copied as u64);
+    let remaining = out.len() - copied;
+    let look_ahead = sequential && out.len() <= ONE_READ_AHEAD_MAX_REQUEST;
+    let (read_bytes, prefetched) = if look_ahead {
+        let window = if ahead.window == 0 {
+            ONE_READ_AHEAD_START.min(window_limit)
+        } else {
+            ahead.window.min(window_limit)
+        };
+        let wanted = remaining.saturating_add(window);
+        ahead.buffer.resize(wanted, 0);
+        let n = match read(&mut ahead.buffer[..wanted], at) {
+            Ok(n) => n.min(wanted),
+            Err(error) => {
+                ahead.valid = false;
+                ahead.cache_pos = 0;
+                ahead.cache_end = 0;
+                return Err(error);
+            }
+        };
+        let delivered = n.min(remaining);
+        out[copied..copied + delivered].copy_from_slice(&ahead.buffer[..delivered]);
+        ahead.cache_at = at;
+        ahead.cache_pos = delivered;
+        ahead.cache_end = n;
+        if n <= delivered {
+            ahead.cache_pos = 0;
+            ahead.cache_end = 0;
+        }
+        ahead.window = window;
+        (n, n - delivered)
+    } else {
+        let n = match read(&mut out[copied..], at) {
+            Ok(n) => n.min(remaining),
+            Err(error) => {
+                ahead.valid = false;
+                ahead.cache_pos = 0;
+                ahead.cache_end = 0;
+                return Err(error);
+            }
+        };
+        (n, 0)
+    };
+    let delivered = read_bytes.saturating_sub(prefetched).min(remaining);
+    ahead.file = file;
+    ahead.next = at.saturating_add(delivered as u64);
+    ahead.valid = true;
+    Ok((
+        copied + delivered,
+        ReadStats {
+            calls: 1,
+            bytes: read_bytes as u64,
+            prefetched: prefetched as u64,
+            reused: copied as u64,
+            abandoned,
+        },
+    ))
 }
 
 /// Disk read counters, one log line every 5 s while the game reads (12-05, v0.3.1): players with the game on
@@ -386,17 +684,27 @@ mod io_stats {
     static BYTES: AtomicU64 = AtomicU64::new(0);
     static NANOS: AtomicU64 = AtomicU64::new(0);
     static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static PREFETCHED: AtomicU64 = AtomicU64::new(0);
+    static REUSED: AtomicU64 = AtomicU64::new(0);
+    static ABANDONED: AtomicU64 = AtomicU64::new(0);
     static SINCE: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
     const EVERY: Duration = Duration::from_secs(5);
 
-    pub(super) fn note(start: Instant, bytes: usize, io: super::Io) {
-        let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        READS.fetch_add(1, Relaxed);
-        BYTES.fetch_add(bytes as u64, Relaxed);
-        NANOS.fetch_add(nanos, Relaxed);
-        LONGEST.fetch_max(nanos, Relaxed);
+    pub(super) fn note(start: Instant, stats: super::ReadStats, io: super::Io) {
+        if stats.calls > 0 {
+            let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            READS.fetch_add(stats.calls, Relaxed);
+            BYTES.fetch_add(stats.bytes, Relaxed);
+            NANOS.fetch_add(nanos, Relaxed);
+            LONGEST.fetch_max(nanos, Relaxed);
+        }
+        PREFETCHED.fetch_add(stats.prefetched, Relaxed);
+        REUSED.fetch_add(stats.reused, Relaxed);
+        ABANDONED.fetch_add(stats.abandoned, Relaxed);
         // The reader that finds 5 s gone writes the line; the others never wait for it.
-        let Ok(mut since) = SINCE.try_lock() else { return };
+        let Ok(mut since) = SINCE.try_lock() else {
+            return;
+        };
         let span = since.elapsed();
         if span < EVERY {
             return;
@@ -407,14 +715,26 @@ mod io_stats {
         let bytes = BYTES.swap(0, Relaxed) as f64;
         let busy = NANOS.swap(0, Relaxed) as f64;
         let longest = LONGEST.swap(0, Relaxed) as f64;
+        let prefetched = PREFETCHED.swap(0, Relaxed) as f64;
+        let reused = REUSED.swap(0, Relaxed) as f64;
+        let abandoned = ABANDONED.swap(0, Relaxed) as f64;
         if reads == 0 {
+            if prefetched == 0.0 && reused == 0.0 && abandoned == 0.0 {
+                return;
+            }
+            tracing::info!(
+                "disk read-ahead fetched {:.0} KB, reused {:.0} KB, and abandoned {:.0} KB without a backing-read sample",
+                prefetched / 1024.0,
+                reused / 1024.0,
+                abandoned / 1024.0,
+            );
             return;
         }
         let secs = span.as_secs_f64();
         tracing::info!(
             "disk reads (VICTORY_DSTORAGE_IO={io:?}, {} readers): {:.1} MB/s, {:.0} reads a second of {:.0} KB \
              on average, {:.2} ms a read on average (longest {:.1} ms); the readers spent {:.0} % of the time \
-             reading (summed, over 100 % = side by side)",
+             reading (summed, over 100 % = side by side); read-ahead fetched {:.0} KB, reused {:.0} KB, abandoned {:.0} KB",
             super::worker_count(),
             bytes / secs / 1e6,
             reads as f64 / secs,
@@ -422,6 +742,9 @@ mod io_stats {
             busy / reads as f64 / 1e6,
             longest / 1e6,
             busy / 1e9 / secs * 100.0,
+            prefetched / 1024.0,
+            reused / 1024.0,
+            abandoned / 1024.0,
         );
     }
 }
@@ -566,7 +889,7 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
         if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
+            stream_log::line(format_args!("P\t{:x}\t{index}\t{at}\t{}", this as usize, stream_log::now()));
         }
     }
     done
@@ -618,6 +941,9 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// In-flight file-backed jobs, tracked even when uncapped so live toggles
+    /// account for reads already in progress.
+    file_reads: usize,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -664,6 +990,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    file_read_slot: Option<FileReadSlot>,
 }
 
 // SAFETY: as for `Lane`.
@@ -683,6 +1010,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    file_reads: 0,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -767,11 +1095,58 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 /// The streaming log (`VICTORY_DSTORAGE_LOG=<file>`): a line for every
 /// request (`R`: queue, number, file, offset, source bytes, destination
 /// bytes, options, when enqueued, submitted, started, done, result), every
-/// status entry written (`S`: array, number, when enqueued, when written),
-/// the title's first look at it after (`P`: array, when written, when
+/// status entry written (`S`: array, index, sequence, when enqueued, when
+/// written, lane), the title's first look at it after (`P`: array, index,
+/// when written, when
 /// seen), every file opened (`F`), and each second what the title's mapping
 /// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
-/// Unix epoch.
+/// Unix epoch. Request rows also include destination/list addresses and page
+/// list hashes when `VICTORY_DSTORAGE_TRACE` is enabled. New rows append
+/// nanosecond stage timings when the log is enabled: fallback permit wait,
+/// file read, zlib inflate, BCPack decode, and destination bookkeeping
+/// outside the fill callback. Scheduler admission waits are in queue delay.
+#[derive(Default)]
+struct RequestStages {
+    enabled: bool,
+    file_read_slot: Option<FileReadSlot>,
+    file_wait_ns: u64,
+    file_read_ns: u64,
+    inflate_ns: u64,
+    bcpack_ns: u64,
+    destination_ns: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    FileRead,
+    Inflate,
+    Bcpack,
+}
+
+impl RequestStages {
+    fn begin(&self) -> Option<std::time::Instant> {
+        self.enabled.then(std::time::Instant::now)
+    }
+
+    fn end(&mut self, stage: Stage, started: Option<std::time::Instant>) {
+        let Some(started) = started else { return };
+        let ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let slot = match stage {
+            Stage::FileRead => &mut self.file_read_ns,
+            Stage::Inflate => &mut self.inflate_ns,
+            Stage::Bcpack => &mut self.bcpack_ns,
+        };
+        *slot = slot.saturating_add(ns);
+    }
+
+    fn measure<T>(&mut self, stage: Stage, action: impl FnOnce() -> T) -> T {
+        let started = self.begin();
+        let result = action();
+        self.end(stage, started);
+        result
+    }
+}
+
 pub(crate) mod stream_log {
     use super::*;
     use std::io::Write;
@@ -817,26 +1192,49 @@ pub(crate) mod stream_log {
         }
     }
 
-    pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
+    pub(super) fn request(
+        job: &Job,
+        started: std::time::Instant,
+        finished: std::time::Instant,
+        result: &Result<(), HRESULT>,
+        stages: &RequestStages,
+    ) {
         if !on() {
             return;
         }
         let now = now();
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
+        let enqueue_ns = job.note.enqueued.zip(job.note.submitted)
+            .map_or(0, |(at, submitted)| submitted.saturating_duration_since(at).as_nanos() as u64);
+        let queue_ns = job.note.submitted
+            .map_or(0, |submitted| started.saturating_duration_since(submitted).as_nanos() as u64);
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
-            job.lane,
-            job.seq,
-            r.source as usize,
-            r.offset,
-            r.source_size,
-            r.destination_size,
-            r.options,
-            ago(job.note.enqueued),
-            ago(job.note.submitted),
-            ago(Some(started)),
-            result.err().unwrap_or(0)
+            "R\t{lane}\t{seq}\t{source:x}\t{offset}\t{source_bytes}\t{destination_bytes}\t{options:x}\t{enqueued}\t{submitted}\t{started_at}\t{now}\t{error:x}\t{destination:x}\t{page_offset}\t{hash_enqueued:x}\t{hash_submitted:x}\t{early}\t{service_ns}\t{file_wait_ns}\t{file_read_ns}\t{inflate_ns}\t{bcpack_ns}\t{destination_ns}\t{enqueue_ns}\t{queue_ns}",
+            lane = job.lane,
+            seq = job.seq,
+            source = r.source as usize,
+            offset = r.offset,
+            source_bytes = r.source_size,
+            destination_bytes = r.destination_size,
+            options = r.options,
+            enqueued = ago(job.note.enqueued),
+            submitted = ago(job.note.submitted),
+            started_at = ago(Some(started)),
+            error = result.err().unwrap_or(0),
+            destination = r.destination as usize,
+            page_offset = r.page_offset,
+            hash_enqueued = job.note.at_enqueue,
+            hash_submitted = job.note.at_submit,
+            early = u8::from(job.note.early),
+            service_ns = finished.saturating_duration_since(started).as_nanos(),
+            file_wait_ns = stages.file_wait_ns,
+            file_read_ns = stages.file_read_ns,
+            inflate_ns = stages.inflate_ns,
+            bcpack_ns = stages.bcpack_ns,
+            destination_ns = stages.destination_ns,
+            enqueue_ns = enqueue_ns,
+            queue_ns = queue_ns,
         ));
     }
 }
@@ -847,7 +1245,10 @@ fn work(scheduler: &'static Scheduler) {
     let mut priority = None;
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(job) = lanes.start_with_limits(
+            Some(scheduler),
+            file_read_limit().map(|limit| limit.reads),
+        ) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -859,13 +1260,23 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let mut job = job;
+        let mut stages = RequestStages {
+            enabled: stream_log::on(),
+            file_read_slot: job.file_read_slot.take(),
+            ..RequestStages::default()
+        };
+        let result = execute_with_stages(&job.request, &mut stages);
+        let finished = std::time::Instant::now();
         reading.end();
         walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
+        stream_log::request(&job, started, finished, &result, &stages);
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Error paths can exit before `read_into` consumes the slot. Release
+        // it before reacquiring `lanes`, which the slot's Drop also locks.
+        drop(stages.file_read_slot.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -910,29 +1321,70 @@ impl Lanes {
         }
     }
 
+    /// Whether a lane head needs an archive-read permit.
+    fn file_reads_waiting(&self) -> bool {
+        self.lanes.values().any(|lane| {
+            lane.reads
+                .front()
+                .is_some_and(|(_, read)| request_reads_file(&read.request))
+        })
+    }
+
+    #[cfg(test)]
+    fn start(&mut self) -> Option<Job> {
+        self.start_with_limits(None, None)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
-    fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+    /// has room for it (or nothing else holds any). A different lane can
+    /// use a free worker without consuming space reserved for the blocked read.
+    /// When archive slots are full, memory-source requests can still run.
+    fn start_with_limits(
+        &mut self,
+        scheduler: Option<&'static Scheduler>,
+        max_file_reads: Option<usize>,
+    ) -> Option<Job> {
+        let allow_file_reads = max_file_reads.map_or(true, |limit| self.file_reads < limit);
+        if !allow_file_reads && self.file_reads_waiting() {
             self.starved = true;
-            self.refused += 1;
-            return None;
         }
-        lane.reads.pop_front();
+        let heads = || {
+            self.lanes.iter().filter_map(|(&id, lane)| {
+                let (seq, read) = lane.reads.front()?;
+                if !allow_file_reads && request_reads_file(&read.request) {
+                    return None;
+                }
+                let class = lane.class;
+                let order = (self.clock[class], class, lane.clock, *seq, id);
+                Some((order, staging_bytes(&read.request)))
+            })
+        };
+        let (first, needed) = heads().min_by_key(|&(order, _)| order)?;
+        let ((_, class, _, _, id), staging) =
+            if needed != 0 && self.staged > 0 && self.staged + needed > self.staging {
+                self.starved = true;
+                self.refused += 1;
+                heads().filter(|&(_, bytes)| bytes == 0).min_by_key(|&(order, _)| order)?
+            } else {
+                (first, needed)
+            };
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
+        let file_read_slot = if request_reads_file(&request) {
+            scheduler.map(|scheduler| {
+                self.file_reads += 1;
+                FileReadSlot(scheduler)
+            })
+        } else {
+            None
+        };
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        // A bypass consumes credit in its own class, but does not move the
+        // global clock past the read still waiting for staging.
+        self.now = first.0;
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
@@ -942,6 +1394,7 @@ impl Lanes {
             request,
             note,
             staging,
+            file_read_slot,
         })
     }
 
@@ -1029,7 +1482,10 @@ impl Lane {
                 .next();
             if stream_log::on() {
                 let at = stream_log::now();
-                stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                stream_log::line(format_args!(
+                    "S\t{:x}\t{}\t{seq}\t{}\t{at}\t{}",
+                    status.array as usize, status.index, status.enqueued, status.lane
+                ));
                 status.written().store(at, Ordering::Relaxed);
             }
             status
@@ -1049,6 +1505,10 @@ fn staging_bytes(request: &Request) -> u64 {
     } else {
         0
     }
+}
+
+fn request_reads_file(request: &Request) -> bool {
+    request.options & MEMORY_SOURCE == 0
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1318,6 +1778,7 @@ impl Traced {
 struct Status {
     array: Array,
     index: u32,
+    lane: u64,
     /// For the log.
     enqueued: u64,
 }
@@ -1359,9 +1820,11 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         return;
     };
     entry.store(E_PENDING, Ordering::Release);
+    // SAFETY: the title passes a queue created by this module.
+    let lane = unsafe { &*this }.state.id;
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    queue(this, Command::Status(Status { array, index, lane, enqueued }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -1448,8 +1911,62 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Per-worker scratch for compressed file input and the zlib-to-BCPack
+/// intermediate. Retaining at most 1 MiB per buffer bounds memory even when
+/// a title submits a single unusually large request.
+const REUSABLE_BUFFER_MAX: usize = 1 << 20;
+
+thread_local! {
+    static COMPRESSED_SOURCE: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+    static DECOMPRESSION_INTERMEDIATE: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+}
+
+fn with_reusable_buffer<R>(
+    pool: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    size: usize,
+    use_buffer: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    if size > REUSABLE_BUFFER_MAX {
+        let mut one_off = vec![0; size];
+        return use_buffer(&mut one_off);
+    }
+    let mut buffer = pool.with_borrow_mut(std::mem::take);
+    buffer.resize(size, 0);
+    let result = use_buffer(&mut buffer);
+    pool.with_borrow_mut(|cached| {
+        if cached.capacity() < buffer.capacity() {
+            *cached = buffer;
+        }
+    });
+    result
+}
+
+/// Calls `use_source` with a compressed source. File-backed input uses a
+/// per-worker reusable buffer; title-owned memory remains borrowed in place.
+fn with_source<R>(
+    request: &Request,
+    read_error: impl FnOnce(HRESULT) -> HRESULT,
+    stages: &mut RequestStages,
+    use_source: impl FnOnce(&[u8], &mut RequestStages) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let size = request.source_size as usize;
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `size` bytes until completion.
+        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return use_source(bytes, stages);
+    }
+    with_reusable_buffer(&COMPRESSED_SOURCE, size, |bytes| {
+        read_into(request, bytes, stages).map_err(read_error)?;
+        use_source(bytes, stages)
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    execute_with_stages(request, &mut RequestStages::default())
+}
+
+fn execute_with_stages(request: &Request, stages: &mut RequestStages) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1478,26 +1995,53 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination_profiled(request, size, stages, |out, stages| {
+            read_into(request, out, stages).map(|()| size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
+    let tables = if bc != 0 {
+        Some(bcpack_tables()?)
     } else {
-        source
+        None
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    with_source(
+        request,
+        |hr| fail(hr, "reading the source"),
+        stages,
+        |source, stages| {
+            if bc != 0 && options & ZLIB != 0 {
+                // The console's order: zlib first, then BCPack.
+                with_reusable_buffer(
+                    &DECOMPRESSION_INTERMEDIATE,
+                    request.intermediate_size as usize,
+                    |packed| {
+                        let n = stages
+                            .measure(Stage::Inflate, || inflate(source, packed))
+                            .map_err(|hr| fail(hr, "zlib"))?;
+                        into_destination_profiled(request, size, stages, |out, stages| {
+                            stages
+                                .measure(Stage::Bcpack, || {
+                                    bcpack::decode(bc, &packed[..n], out, tables.unwrap())
+                                })
+                                .map(|()| out.len())
+                                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                        })
+                    },
+                )
+            } else {
+                into_destination_profiled(request, size, stages, |out, stages| match tables {
+                    Some(tables) => stages
+                        .measure(Stage::Bcpack, || bcpack::decode(bc, source, out, tables))
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                    None => stages
+                        .measure(Stage::Inflate, || inflate(source, out))
+                        .map_err(|hr| fail(hr, "zlib")),
+                })
+            }
+        },
+    )?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1594,20 +2138,6 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
-}
-
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
@@ -1621,6 +2151,7 @@ const READ_RETRIES: u32 = 8;
 /// intact whenever disabled.
 /// CREDITS: iceboerg00/larp-amd PR #323 (PotatoOfDoom, commit 40a2ad9, GPL-3).
 struct FileReadLimit {
+    reads: usize,
     available: Mutex<usize>,
     ready: Condvar,
 }
@@ -1646,6 +2177,20 @@ impl Drop for FileReadPermit<'_> {
     }
 }
 
+/// An archive read admitted by the scheduler; its release wakes workers that
+/// left file-backed requests queued at the configured concurrency limit.
+struct FileReadSlot(&'static Scheduler);
+
+impl Drop for FileReadSlot {
+    fn drop(&mut self) {
+        let mut lanes = self.0.lock();
+        lanes.file_reads -= 1;
+        if lanes.file_reads_waiting() {
+            self.0.work.notify_one();
+        }
+    }
+}
+
 fn file_read_limit() -> Option<&'static FileReadLimit> {
     #[cfg(windows)]
     if !victory_gpu::dstorage_file_reads_on() {
@@ -1666,6 +2211,7 @@ fn file_read_limit() -> Option<&'static FileReadLimit> {
                 .unwrap_or(1);
             tracing::info!(reads, "dstorage: concurrent archive reads limited (@dstorage_file_reads)");
             FileReadLimit {
+                reads,
                 available: Mutex::new(reads),
                 ready: Condvar::new(),
             }
@@ -1674,18 +2220,29 @@ fn file_read_limit() -> Option<&'static FileReadLimit> {
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into(request: &Request, out: &mut [u8], stages: &mut RequestStages) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    let _permit = file_read_limit().map(FileReadLimit::acquire);
+    let wait_started = stages.begin();
+    let _slot = stages.file_read_slot.take();
+    let _permit = if _slot.is_none() {
+        file_read_limit().map(FileReadLimit::acquire)
+    } else {
+        None
+    };
+    if let Some(wait_started) = wait_started {
+        let ns = wait_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        stages.file_wait_ns = stages.file_wait_ns.saturating_add(ns);
+    }
     // SAFETY: a file object we created; the title keeps it open.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .files;
     let started = std::time::Instant::now();
+    let stage_started = stages.begin();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
         if done == out.len() {
@@ -1718,6 +2275,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         tries += 1;
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
+    stages.end(Stage::FileRead, stage_started);
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
 }
@@ -1775,6 +2333,36 @@ fn into_destination(
         pages = now;
     }
     Ok(())
+}
+
+/// Measures destination bookkeeping separately from the fill callback. This
+/// isolates page mapping/write overhead while the callback's read and decode
+/// stages keep their own timings.
+fn into_destination_profiled(
+    request: &Request,
+    len: usize,
+    stages: &mut RequestStages,
+    mut fill: impl FnMut(&mut [u8], &mut RequestStages) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let destination_started = stages.begin();
+    let mut fill_ns = 0u64;
+    let result = into_destination(request, len, |out| {
+        let fill_started = stages.begin();
+        let result = fill(out, stages);
+        if let Some(fill_started) = fill_started {
+            fill_ns = fill_ns.saturating_add(
+                fill_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            );
+        }
+        result
+    });
+    if let Some(destination_started) = destination_started {
+        let elapsed = destination_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        stages.destination_ns = stages
+            .destination_ns
+            .saturating_add(elapsed.saturating_sub(fill_ns));
+    }
+    result
 }
 
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
@@ -2026,6 +2614,292 @@ mod tests {
     }
 
     #[test]
+    fn worker_profile_caps_hdd_concurrency_but_keeps_explicit_values() {
+        assert_eq!(resolve_worker_count(None, Some(6), 12, true), 4);
+        assert_eq!(resolve_worker_count(None, None, 12, true), 4);
+        assert_eq!(resolve_worker_count(None, Some(6), 12, false), 6);
+        assert_eq!(resolve_worker_count(None, None, 12, false), 12);
+        assert_eq!(resolve_worker_count(Some(8), Some(6), 12, true), 8);
+        assert_eq!(resolve_worker_count(Some(0), Some(6), 12, true), 1);
+    }
+
+    #[test]
+    fn reusable_scratch_recycles_normal_requests_and_drops_oversized_capacity() {
+        thread_local! {
+            static TEST_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+        }
+
+        let first = with_reusable_buffer(&TEST_BUFFER, 256, |buffer| {
+            buffer.fill(0x5a);
+            buffer.as_ptr() as usize
+        });
+        let second = with_reusable_buffer(&TEST_BUFFER, 256, |buffer| {
+            assert!(buffer.iter().all(|&byte| byte == 0x5a));
+            buffer.as_ptr() as usize
+        });
+        assert_eq!(first, second, "the same allocation serves repeated requests");
+
+        let retained = TEST_BUFFER.with_borrow(Vec::capacity);
+        with_reusable_buffer(&TEST_BUFFER, REUSABLE_BUFFER_MAX + 1, |_| ());
+        assert_eq!(
+            TEST_BUFFER.with_borrow(Vec::capacity),
+            retained,
+            "oversized one-off requests are not retained on worker threads"
+        );
+    }
+
+    #[test]
+    fn memory_sources_stay_borrowed_without_copying_to_scratch() {
+        let source = pattern(257);
+        let request = request(
+            MEMORY_SOURCE,
+            std::ptr::null_mut(),
+            0,
+            source.as_ptr().cast(),
+            0,
+            source.len(),
+        );
+        let pointer = with_source(&request, |hr| hr, &mut RequestStages::default(), |bytes, _| {
+            assert_eq!(bytes, source);
+            Ok(bytes.as_ptr() as usize)
+        })
+        .unwrap();
+        assert_eq!(pointer, source.as_ptr() as usize);
+    }
+
+    #[test]
+    fn sequential_single_handle_reads_share_bounded_archive_windows() {
+        const PIECE: usize = 48 << 10;
+        let source = pattern(2 << 20);
+        let mut ahead = OneReadAhead::default();
+        let calls = std::cell::Cell::new(0);
+        let mut physical_bytes = 0;
+        let mut prefetched = 0;
+        let mut reused = 0;
+        let mut disk = |out: &mut [u8], offset: u64| {
+            calls.set(calls.get() + 1);
+            let start = offset as usize;
+            let count = out.len().min(source.len().saturating_sub(start));
+            out[..count].copy_from_slice(&source[start..start + count]);
+            Ok(count)
+        };
+
+        for index in 0..6 {
+            let offset = index * PIECE;
+            let mut out = vec![0; PIECE];
+            let (count, stats) =
+                read_one_ahead(&mut ahead, 7, &mut out, offset as u64, &mut disk).unwrap();
+            assert_eq!(count, PIECE);
+            assert_eq!(out, source[offset..offset + PIECE]);
+            physical_bytes += stats.bytes;
+            prefetched += stats.prefetched;
+            reused += stats.reused;
+        }
+
+        assert_eq!(
+            calls.get(),
+            3,
+            "six adjacent 48 KiB reads use half as many host reads"
+        );
+        assert_eq!(
+            physical_bytes,
+            (2 * PIECE + ONE_READ_AHEAD_START + (PIECE - (16 << 10)) + 2 * ONE_READ_AHEAD_START)
+                as u64
+        );
+        assert_eq!(prefetched, (3 * ONE_READ_AHEAD_START) as u64);
+        assert_eq!(reused, (160 << 10) as u64);
+
+        // A distant request abandons the cached tail and returns its own bytes.
+        let offset = 1 << 20;
+        let mut out = [0u8; 128];
+        let (count, stats) =
+            read_one_ahead(&mut ahead, 7, &mut out, offset as u64, &mut disk).unwrap();
+        assert_eq!(count, out.len());
+        assert_eq!(out, source[offset..offset + out.len()]);
+        assert_eq!(stats.prefetched, 0);
+        assert_eq!(stats.reused, 0);
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn interleaved_archives_keep_independent_read_ahead_windows() {
+        const PIECE: usize = 48 << 10;
+        let first = pattern(1 << 20);
+        let second: Vec<_> = pattern(1 << 20)
+            .into_iter()
+            .map(|byte| byte ^ 0xa5)
+            .collect();
+        let sources = [(11, first), (22, second)];
+        let calls = std::cell::Cell::new(0);
+        let mut pool = ReadAheadPool::default();
+        let mut physical_bytes = 0;
+        let mut reused = 0;
+        let mut prefetched = 0;
+
+        // Model two packed archive streams alternating on the same worker.
+        // A one-window cache loses each file's tail whenever the other file
+        // is read; the bounded pool keeps both tails available.
+        for (file, piece) in [
+            (11, 0),
+            (11, 1),
+            (22, 0),
+            (22, 1),
+            (11, 2),
+            (22, 2),
+            (11, 3),
+            (22, 3),
+        ] {
+            let offset = piece * PIECE;
+            let mut out = vec![0; PIECE];
+            let (count, stats) = pool
+                .read(file, &mut out, offset as u64, |buffer, at| {
+                    calls.set(calls.get() + 1);
+                    let source = &sources.iter().find(|(id, _)| *id == file).unwrap().1;
+                    let start = at as usize;
+                    let count = buffer.len().min(source.len().saturating_sub(start));
+                    buffer[..count].copy_from_slice(&source[start..start + count]);
+                    Ok(count)
+                })
+                .unwrap();
+            assert_eq!(count, PIECE);
+            let source = &sources.iter().find(|(id, _)| *id == file).unwrap().1;
+            assert_eq!(out, source[offset..offset + PIECE]);
+            physical_bytes += stats.bytes;
+            reused += stats.reused;
+            prefetched += stats.prefetched;
+        }
+
+        // Compare the same access order with the previous one-window policy.
+        let single_calls = std::cell::Cell::new(0);
+        let mut single = OneReadAhead::default();
+        let mut single_physical_bytes = 0;
+        for (file, piece) in [
+            (11, 0),
+            (11, 1),
+            (22, 0),
+            (22, 1),
+            (11, 2),
+            (22, 2),
+            (11, 3),
+            (22, 3),
+        ] {
+            let mut out = vec![0; PIECE];
+            let (_, stats) = read_one_ahead(
+                &mut single,
+                file,
+                &mut out,
+                (piece * PIECE) as u64,
+                |buffer, at| {
+                    single_calls.set(single_calls.get() + 1);
+                    let source = &sources.iter().find(|(id, _)| *id == file).unwrap().1;
+                    let start = at as usize;
+                    let count = buffer.len().min(source.len().saturating_sub(start));
+                    buffer[..count].copy_from_slice(&source[start..start + count]);
+                    Ok(count)
+                },
+            )
+            .unwrap();
+            single_physical_bytes += stats.bytes;
+        }
+
+        assert_eq!(pool.len, READ_AHEAD_ARCHIVES_PER_WORKER);
+        assert_eq!(
+            calls.get(),
+            6,
+            "two retained windows avoid two backing reads"
+        );
+        assert_eq!(single_calls.get(), 8, "one window loses both cached tails");
+        assert_eq!(
+            physical_bytes, single_physical_bytes,
+            "the shorter schedule does not increase bytes read"
+        );
+        assert_eq!(physical_bytes, (512 << 10) as u64);
+        assert_eq!(reused, (128 << 10) as u64);
+        assert_eq!(prefetched, (256 << 10) as u64);
+    }
+
+    #[test]
+    fn interleaved_read_ahead_grows_only_after_repeated_window_use() {
+        const PIECE: usize = 48 << 10;
+        const REQUESTS_PER_ARCHIVE: usize = 32;
+        let first = pattern(REQUESTS_PER_ARCHIVE * PIECE);
+        let second: Vec<_> = first.iter().map(|byte| byte ^ 0x5a).collect();
+        let sources = [(11, first), (22, second)];
+
+        let replay = |window_limit| {
+            let mut pool = ReadAheadPool::default();
+            let mut backing_reads = 0u64;
+            let mut backing_bytes = 0u64;
+            let mut reused = 0u64;
+            let mut prefetched = 0u64;
+            let mut abandoned = 0u64;
+            for piece in 0..REQUESTS_PER_ARCHIVE {
+                for file in [11, 22] {
+                    let source = &sources.iter().find(|(id, _)| *id == file).unwrap().1;
+                    let offset = piece * PIECE;
+                    let mut out = vec![0; PIECE];
+                    let (count, stats) = pool
+                        .read_with_limit(
+                            file,
+                            &mut out,
+                            offset as u64,
+                            window_limit,
+                            |buffer, at| {
+                                backing_reads += 1;
+                                let start = at as usize;
+                                let count = buffer.len().min(source.len().saturating_sub(start));
+                                buffer[..count].copy_from_slice(&source[start..start + count]);
+                                Ok(count)
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(count, PIECE);
+                    assert_eq!(out, source[offset..offset + PIECE]);
+                    backing_bytes += stats.bytes;
+                    reused += stats.reused;
+                    prefetched += stats.prefetched;
+                    abandoned += stats.abandoned;
+                }
+            }
+            (backing_reads, backing_bytes, reused, prefetched, abandoned)
+        };
+
+        let fixed = replay(ONE_READ_AHEAD_START);
+        let adaptive = replay(ONE_READ_AHEAD_BYTES);
+        assert_eq!(fixed, (34, 3 << 20, 1_966_080, 1_966_080, 0));
+        assert_eq!(adaptive, (18, 3 << 20, 2_555_904, 2_555_904, 0));
+    }
+
+    #[test]
+    fn read_ahead_pool_evicts_lru_and_accounts_for_unused_tail() {
+        const PIECE: usize = 48 << 10;
+        let source = pattern(1 << 20);
+        let mut pool = ReadAheadPool::default();
+        let mut disk = |buffer: &mut [u8], at: u64| {
+            let start = at as usize;
+            let count = buffer.len().min(source.len().saturating_sub(start));
+            buffer[..count].copy_from_slice(&source[start..start + count]);
+            Ok(count)
+        };
+
+        for (file, offset) in [(1, 0), (1, PIECE), (2, 0), (2, PIECE)] {
+            let mut out = vec![0; PIECE];
+            pool.read(file, &mut out, offset as u64, &mut disk).unwrap();
+        }
+
+        let mut out = vec![0; PIECE];
+        let (_, stats) = pool.read(3, &mut out, 0, &mut disk).unwrap();
+        assert_eq!(out, source[..PIECE]);
+        assert_eq!(stats.abandoned, ONE_READ_AHEAD_START as u64);
+        assert_eq!(pool.len, READ_AHEAD_ARCHIVES_PER_WORKER);
+        assert!(
+            pool.entries[..pool.len]
+                .iter()
+                .all(|entry| entry.ahead.file != 1)
+        );
+    }
+
+    #[test]
     fn request_layout_is_the_titles() {
         assert_eq!(size_of::<Request>(), 0x48);
         assert_eq!(std::mem::offset_of!(Request, destination_size), 0x18);
@@ -2073,6 +2947,40 @@ mod tests {
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
         void(queue, 0x40);
+    }
+
+    #[test]
+    fn synthetic_mixed_archive_replay_separates_read_and_decode_stages() {
+        let plain = pattern(96 << 10);
+        let packed = compress_zlib(&plain);
+        let mut contents = plain.clone();
+        let packed_at = contents.len() as u64;
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+
+        let mut raw = vec![0u8; plain.len()];
+        let raw_request = request(0, raw.as_mut_ptr().cast(), raw.len(), file, 0, raw.len());
+        let mut raw_stages = RequestStages { enabled: true, ..RequestStages::default() };
+        assert_eq!(execute_with_stages(&raw_request, &mut raw_stages), Ok(()));
+        assert_eq!(raw, plain);
+        assert!(raw_stages.file_read_ns > 0);
+        assert_eq!((raw_stages.inflate_ns, raw_stages.bcpack_ns), (0, 0));
+
+        let mut inflated = vec![0u8; plain.len()];
+        let zlib_request = request(
+            ZLIB,
+            inflated.as_mut_ptr().cast(),
+            inflated.len(),
+            file,
+            packed_at,
+            packed.len(),
+        );
+        let mut zlib_stages = RequestStages { enabled: true, ..RequestStages::default() };
+        assert_eq!(execute_with_stages(&zlib_request, &mut zlib_stages), Ok(()));
+        assert_eq!(inflated, plain);
+        assert!(zlib_stages.file_read_ns > 0);
+        assert!(zlib_stages.inflate_ns > 0);
+        assert_eq!(zlib_stages.bcpack_ns, 0);
     }
 
     #[test]
@@ -2338,6 +3246,26 @@ mod tests {
         }
     }
 
+    /// Both production handle modes return exact slices across adjacent
+    /// archive reads; worker handles retain their own bounded read-ahead.
+    #[test]
+    fn sequential_file_reads_return_exact_bytes_in_both_handle_modes() {
+        const PIECE: usize = 48 << 10;
+        let plain = pattern(2 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, &plain).unwrap();
+        for mode in [Io::One, Io::Handles] {
+            let file = Files::open_for_test(path.to_str().unwrap(), mode);
+            for index in 0..6 {
+                let offset = index * PIECE;
+                let mut out = vec![0u8; PIECE];
+                assert_eq!(file.read_at(&mut out, offset as u64).unwrap(), PIECE);
+                assert_eq!(out, plain[offset..offset + PIECE]);
+            }
+        }
+    }
+
     /// Lanes without workers: what `start` picks, and when statuses land.
     fn lanes(staging: u64) -> Lanes {
         Lanes {
@@ -2346,6 +3274,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            file_reads: 0,
             starved: false,
             clock: [0; 3],
             now: 0,
@@ -2355,6 +3284,15 @@ mod tests {
             bcpack: Default::default(),
             since: None,
         }
+    }
+
+    fn test_scheduler() -> &'static Scheduler {
+        static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
+        SCHEDULER.get_or_init(|| Scheduler {
+            lanes: Mutex::new(lanes(STAGING)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        })
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -2412,13 +3350,115 @@ mod tests {
     }
 
     #[test]
+    fn blocked_staging_preserves_lane_order_and_allows_a_raw_read_elsewhere() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        l.lanes.insert(2, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 120); // The existing oversized-read exception.
+        read(&mut l, 0, ZLIB, 60);
+        read(&mut l, 0, 0, 16); // A later read on the blocked lane stays there.
+        l.submit(0, false);
+        let oversized = l.start().unwrap();
+        // The normal class has already used more of its share.
+        l.clock[1] = 300;
+        read(&mut l, 1, 0, 24);
+        read(&mut l, 2, ZLIB, 10);
+        l.submit(1, false);
+        l.submit(2, false);
+
+        let raw = l.start().expect("a second worker can read without staging");
+        assert_eq!((raw.lane, raw.staging, l.staged), (1, 0, 120));
+        l.finish(&raw, Ok(()));
+        assert!(l.start().is_none(), "staged work still needs to wait");
+        l.finish(&oversized, Ok(()));
+        let next = l.start().unwrap();
+        assert_eq!((next.lane, next.staging), (0, 60));
+        let later = l.start().unwrap();
+        assert_eq!((later.lane, later.staging), (0, 0));
+    }
+
+    #[test]
+    fn archive_read_cap_keeps_workers_for_memory_requests() {
+        // Paired synthetic baseline: before admission control, two workers
+        // dequeue archive jobs and block at the one-read semaphore; the
+        // memory-source request remains queued and both staging buffers stay
+        // reserved.
+        let mut legacy = lanes(32);
+        legacy.lanes.insert(0, Lane::new(2, 64));
+        legacy.lanes.insert(1, Lane::new(-1, 64));
+        legacy.clock[0] = 100;
+        read(&mut legacy, 0, ZLIB, 16);
+        read(&mut legacy, 0, ZLIB, 16);
+        read(&mut legacy, 1, MEMORY_SOURCE, 16);
+        legacy.submit(0, false);
+        legacy.submit(1, false);
+        let old_first = legacy.start().unwrap();
+        let old_second = legacy.start().unwrap();
+        assert_eq!((old_first.lane, old_second.lane), (0, 0));
+        assert_eq!(legacy.staged, 32);
+        assert!(legacy.lanes[&1].reads.front().is_some());
+        legacy.finish(&old_first, Ok(()));
+        legacy.finish(&old_second, Ok(()));
+
+        let scheduler = test_scheduler();
+        let mut lanes = scheduler.lock();
+        lanes.staging = 32;
+        lanes.lanes.insert(0, Lane::new(2, 64));
+        lanes.lanes.insert(1, Lane::new(-1, 64));
+        lanes.clock[0] = 100;
+        read(&mut lanes, 0, ZLIB, 16);
+        read(&mut lanes, 0, ZLIB, 16);
+        read(&mut lanes, 1, MEMORY_SOURCE, 16);
+        lanes.submit(0, false);
+        lanes.submit(1, false);
+
+        let mut first = lanes.start_with_limits(Some(scheduler), Some(1)).unwrap();
+        assert_eq!(first.lane, 0);
+        assert_eq!(lanes.file_reads, 1);
+        assert_eq!(lanes.staged, 16);
+
+        let memory = lanes
+            .start_with_limits(Some(scheduler), Some(1))
+            .expect("a memory source can use the worker while archive reads are capped");
+        assert_eq!(memory.lane, 1);
+        assert!(memory.file_read_slot.is_none());
+        assert!(lanes.start_with_limits(Some(scheduler), Some(1)).is_none());
+        assert_eq!(
+            lanes.staged, 16,
+            "a queued archive read reserves no staging"
+        );
+        lanes.finish(&memory, Ok(()));
+        drop(lanes);
+
+        // A file slot releases the scheduler's admission counter and wakes
+        // workers. Drop it outside the lane lock because it reacquires it.
+        drop(first.file_read_slot.take());
+        let mut lanes = scheduler.lock();
+        assert_eq!(lanes.file_reads, 0);
+        // The first request can still be decoding while its read slot is
+        // reused; both compressed buffers fit in the bounded staging area.
+        let mut second = lanes.start_with_limits(Some(scheduler), Some(1)).unwrap();
+        assert_eq!(second.lane, 0);
+        assert_eq!(lanes.file_reads, 1);
+        assert_eq!(lanes.staged, 32);
+        drop(lanes);
+
+        drop(second.file_read_slot.take());
+        let mut lanes = scheduler.lock();
+        lanes.finish(&first, Ok(()));
+        lanes.finish(&second, Ok(()));
+        assert_eq!(lanes.file_reads, 0);
+    }
+
+    #[test]
     fn a_status_waits_for_every_earlier_read() {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 64));
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, lane: 0, enqueued: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);

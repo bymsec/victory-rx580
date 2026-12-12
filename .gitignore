@@ -1,5 +1,6 @@
 target/
 run/
 build.log
+__pycache__/
 rx580/modmenu/bin/
 rx580/modmenu/obj/

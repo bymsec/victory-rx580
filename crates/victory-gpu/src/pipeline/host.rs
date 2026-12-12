@@ -408,10 +408,7 @@ impl EmulatedMeshPipeline {
 
     /// The groups a slot of `slot_bytes` holds (at most 65,535; 0: none).
     pub(crate) fn capacity(&self, slot_bytes: u64) -> u32 {
-        match self.group_bytes() {
-            0 => 0,
-            g => u32::try_from(slot_bytes / g).unwrap_or(u32::MAX).min(65_535),
-        }
+        groups_for_bytes(slot_bytes, self.group_bytes())
     }
 
     /// With [`Self::indexed`]: the index buffer of a slot at `gpu` filled for
@@ -431,6 +428,15 @@ impl EmulatedMeshPipeline {
             SizeInBytes: u32::try_from(bytes).ok()?,
             Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
         })
+    }
+}
+
+/// Groups a mesh fallback output slot can hold, including any indexed
+/// triangle-list tail already accounted for by `group_bytes`.
+fn groups_for_bytes(slot_bytes: u64, group_bytes: u64) -> u32 {
+    match group_bytes {
+        0 => 0,
+        g => u32::try_from(slot_bytes / g).unwrap_or(u32::MAX).min(65_535),
     }
 }
 
@@ -2521,6 +2527,25 @@ mod tests {
             assert_eq!(host_static_sampler_filter(other, true), other);
             assert_eq!(host_static_sampler_filter(other, false), other);
         }
+    }
+
+    #[test]
+    fn mesh_fallback_scratch_size_reduces_large_dispatch_chunks() {
+        const MIB: u64 = 1 << 20;
+        // In the chunked scratch fallback, a group of this size holds only
+        // 204 groups in an 8 MiB slot and 818 in a 32 MiB slot.
+        assert_eq!(groups_for_bytes(8 * MIB, 41_000), 204);
+        assert_eq!(groups_for_bytes(32 * MIB, 41_000), 818);
+        // A separate synthetic small-group case fits 1,248 in one 32 MiB slot.
+        assert!(groups_for_bytes(32 * MIB, 26_000) >= 1_248);
+        assert_eq!(1_248u32.div_ceil(204), 7);
+        assert_eq!(1_248u32.div_ceil(818), 2);
+    }
+
+    #[test]
+    fn mesh_fallback_capacity_handles_zero_and_host_limit() {
+        assert_eq!(groups_for_bytes(32 << 20, 0), 0);
+        assert_eq!(groups_for_bytes(u64::MAX, 1), 65_535);
     }
 }
 

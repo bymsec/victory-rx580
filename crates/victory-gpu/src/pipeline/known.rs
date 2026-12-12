@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -71,7 +71,8 @@ fn book() -> Option<&'static Recorder> {
             walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
-            }),
+                true
+            }).inspect_err(|error| tracing::warn!(%error, "could not read title pipeline book")).ok()?,
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
@@ -217,33 +218,60 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 }
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
-/// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+/// ends. The reader only visits records present at open, and can stop early.
+fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8]) -> bool) -> io::Result<u64> {
+    let file = match std::fs::File::open(dir.join(PIPELINES)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let len = file.metadata()?.len();
+    let mut file = BufReader::with_capacity(64 * 1024, file);
+    let mut entry = Vec::new();
+    let mut head = [0; 4];
     let (mut at, mut n) = (0, 0);
-    while let Some(head) = bytes.get(at..at + 4) {
-        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        let Some(entry) = bytes.get(at + 4..at + 4 + size) else { break };
-        f(n, entry);
-        (at, n) = (at + 4 + size, n + 1);
+    while len - at >= head.len() as u64 {
+        file.read_exact(&mut head)?;
+        let size = u32::from_le_bytes(head) as usize;
+        let record_len = head.len() as u64 + size as u64;
+        if record_len > len - at {
+            break;
+        }
+        if size > entry.len() {
+            entry.try_reserve(size - entry.len()).map_err(io::Error::other)?;
+            entry.resize(size, 0);
+        }
+        let record = &mut entry[..size];
+        file.read_exact(record)?;
+        at += record_len;
+        if !f(n, record) {
+            break;
+        }
+        n += 1;
     }
-    at as u64
+    Ok(at)
 }
 
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    walk_pipelines(dir, |_, _| n += 1);
-    n
+    let scanned = walk_pipelines(dir, |_, _| {
+        n += 1;
+        true
+    });
+    scanned.map_or(0, |_| n)
 }
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+    let scanned = walk_pipelines(dir, |_, e| {
+        all.push(e.first_chunk::<16>().map_or_else(String::new, |id| {
+            format!("{:032x}", u128::from_be_bytes(*id))
+        }));
+        true
     });
-    all
+    scanned.map_or_else(|_| Vec::new(), |_| all)
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -273,11 +301,14 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    if walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
-    });
+        entries.len() < wanted.len()
+    }).is_err() {
+        return;
+    }
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -318,33 +349,37 @@ pub(super) fn load_used(
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
         return (0, 0);
     };
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
-    if bytes.is_empty() {
-        return (0, 0);
-    }
     let mut cached_shaders: HashMap<(u8, [u8; 32]), Arc<Shader>> = HashMap::new();
     let mut loaded = 0usize;
     let mut missing_shader = 0usize;
-    let mut at = 0usize;
-    while let Some(head) = bytes.get(at..at + 4) {
-        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        let Some(entry) = bytes.get(at + 4..at + 4 + size) else { break };
-        at += 4 + size;
-        let Some(id) = entry.get(..16) else { continue };
-        let key: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        if !wanted.contains(&key) {
-            continue;
+    let scanned = walk_pipelines(dir, |_, entry| {
+        let Some(id) = entry.first_chunk::<16>() else { return true };
+        let hex = key_hex(id);
+        let key = std::str::from_utf8(&hex).expect("hex digits are ASCII");
+        if !wanted.contains(key) {
+            return true;
         }
         let Some((shaders, g)) = parse_cached(entry, &places, &mut file, &mut cached_shaders) else {
             missing_shader += 1;
-            continue;
+            return true;
         };
         loaded += 1;
-        if !on_entry(&key, shaders, g) {
-            break;
-        }
+        on_entry(key, shaders, g)
+    });
+    if let Err(error) = scanned {
+        tracing::warn!(%error, "stopped reading the title pipeline book during boot warm");
     }
     (loaded, missing_shader)
+}
+
+fn key_hex(id: &[u8; 16]) -> [u8; 32] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0; 32];
+    for (pair, byte) in hex.chunks_exact_mut(2).zip(id) {
+        pair[0] = DIGITS[(byte >> 4) as usize];
+        pair[1] = DIGITS[(byte & 15) as usize];
+    }
+    hex
 }
 
 #[allow(clippy::type_complexity)]
@@ -648,7 +683,7 @@ mod tests {
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "01".repeat(16));
-        assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
+        assert_eq!(walk_pipelines(&dir, |_, _| true).unwrap(), 48);
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
         shader.extend(4u32.to_le_bytes());
@@ -661,4 +696,66 @@ mod tests {
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn boot_warm_scans_only_wanted_keys_and_can_stop_early() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let container = b"synthetic compute shader";
+        let hash = blake3::hash(container);
+        let mut shaders = vec![5];
+        shaders.extend(hash.as_bytes());
+        shaders.extend((container.len() as u32).to_le_bytes());
+        shaders.extend(container);
+        std::fs::write(dir.join(SHADERS), shaders).unwrap();
+
+        let mut pipelines = Vec::new();
+        for (key, shader) in [(0u128, hash.as_bytes()), (1, &[0; 32]), (10, hash.as_bytes()), (11, hash.as_bytes())] {
+            pipelines.extend(51u32.to_le_bytes());
+            pipelines.extend(key.to_be_bytes());
+            pipelines.extend([1, 5]);
+            pipelines.extend(shader);
+            pipelines.push(0);
+        }
+        pipelines.extend(u32::MAX.to_le_bytes());
+        std::fs::write(dir.join(PIPELINES), pipelines).unwrap();
+
+        let recorded = keys(dir);
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[2], "0000000000000000000000000000000a");
+        let wanted = recorded[1..].iter().cloned().collect();
+        let (loaded, missing) = load_used(dir, &wanted, |key, shaders, graphics| {
+            assert_eq!(key, recorded[2]);
+            assert_eq!(shaders[0].container, container);
+            assert!(graphics.is_none());
+            false
+        });
+        assert_eq!((loaded, missing), (1, 1));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "benchmark; set VICTORY_BENCH_PIPELINE_DIR to a fixture directory"]
+fn bench_pipeline_book_keys() {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let dir = PathBuf::from(std::env::var_os("VICTORY_BENCH_PIPELINE_DIR").unwrap());
+    let began = std::time::Instant::now();
+    let keys = keys(&dir);
+    let elapsed = began.elapsed();
+    assert!(!keys.is_empty());
+    let digest = blake3::hash(keys.join("").as_bytes());
+
+    let mut memory = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: pseudo-handle for this process, with a writable counter struct.
+    assert_ne!(unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut memory, size) }, 0);
+    println!(
+        "records={} digest={digest} elapsed_us={} peak_commit_bytes={}",
+        keys.len(),
+        elapsed.as_micros(),
+        memory.PeakPagefileUsage,
+    );
 }

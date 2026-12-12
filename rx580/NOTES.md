@@ -29,7 +29,7 @@ Medians at 3,800 to 4,400 draws, one RX 580, one session each, scenes not identi
 
 | Problem | Change | Measured (one RX 580) |
 |---|---|---|
-| Models and objects appear and vanish | `VICTORY_MESH_SLOT_MB=32`: an emulated mesh draw's groups past its output slot (8 MB) were dropped without a word. The slot holds 202 to 780 groups of the sizes the title uses, it asked for up to 1,248 | gone for the user in one session after it; Wyrchik pointed at the output capacity on an RX 580 |
+| Large emulated-mesh batches fall back to chunked scratch rendering | 32 MiB default slots: with eight slots, the Ping-Pong bank grows from 32 to 128 MiB, so a synthetic 1,248-group draw at 41,000 output bytes per group (about 49 MiB) fits by size in one direct batch when the shader is eligible; the 8 MiB default sends it through chunked fallback | Earlier session notes report object visibility improved with explicit 32 MiB; the latest captured run's largest mesh dispatch was 93 groups, so gameplay gains are unverified. The default ring uses 192 MiB more VRAM |
 | Stalls of 2 to 17 seconds, the whole PC starved | `VICTORY_TITLE_HIGHEST=-1`: the title's six or seven "highest" job threads polled all six cores, the threads that submit the frame waited (priority inversion) | frozen log lines (over 600 ms) 22 of 32 before, 0 of 300 and 0 of 319 after |
 | Ray tracing work that shows nothing on a card without it | skip lists, live through `VICTORY_SKIP_FILE` | about 15 to 20 ms for the screen probes, 10 ms for the rest, a scene at a time |
 
