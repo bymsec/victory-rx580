@@ -85,11 +85,25 @@ pub(crate) fn list_made(list: usize, pipelines: &Arc<Mutex<BTreeSet<String>>>) {
     lists.insert(list, Arc::downgrade(pipelines));
 }
 
-/// The 16-digit hex words of `text`.
-fn hashes(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() == 16 && w.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
+/// The stage names `pipeline::Shader` writes before its hash.
+const STAGES: [&str; 8] = ["amplification", "compute", "domain", "geometry", "vertex", "pixel", "hull", "mesh"];
+
+/// The `(stage, hash)` pairs in a pipeline's name, as `pipeline::Shader`'s
+/// `Debug` writes it: `"[vertex 0123456789abcdef, pixel fedcba9876543210]"`.
+/// A 16-digit hex word with no stage before it is returned as `shader`.
+fn named_hashes(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stage: Option<&str> = None;
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.len() == 16 && word.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let known = stage.filter(|s| STAGES.contains(s)).unwrap_or("shader");
+            out.push((known.to_owned(), word.to_ascii_lowercase()));
+            stage = None;
+        } else if !word.is_empty() {
+            stage = Some(word);
+        }
+    }
+    out
 }
 
 /// The host device is gone, or the title crashed (perhaps its watchdog,
@@ -132,13 +146,23 @@ pub(crate) fn device_removed(device: &ID3D12Device) {
             node = n.pNext;
         }
     }
-    let mut in_stuck = BTreeSet::new();
+    // `in_stuck` keeps the stage, for the log; `stuck_hashes` has only the
+    // hashes, to match the first binds (whose stage may not match the name).
+    let mut in_stuck: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut stuck_hashes: BTreeSet<String> = BTreeSet::new();
     let mut unknown = 0;
     if let Ok(lists) = LISTS.try_lock() {
         for list in &stuck {
             match lists.as_ref().and_then(|l| l.get(list)).and_then(Weak::upgrade) {
                 Some(bound) => match bound.try_lock() {
-                    Ok(names) => in_stuck.extend(names.iter().flat_map(|n| hashes(n).collect::<Vec<_>>())),
+                    Ok(names) => {
+                        for name in names.iter() {
+                            for (stage, hash) in named_hashes(name) {
+                                stuck_hashes.insert(hash.clone());
+                                in_stuck.insert((stage, hash));
+                            }
+                        }
+                    }
                     Err(_) => unknown += 1,
                 },
                 None => unknown += 1,
@@ -146,14 +170,16 @@ pub(crate) fn device_removed(device: &ID3D12Device) {
         }
     }
     let mut suspects: Vec<(&'static str, String)> = Vec::new();
+    let mut since_last_first_bind: Option<Duration> = None;
     if let Ok(recent) = RECENT.try_lock()
         && let Some(&(last, ..)) = recent.back()
     {
+        since_last_first_bind = Some(last.elapsed());
         for (at, stage, hash) in recent.iter().rev() {
             if last.duration_since(*at) > NEW_FOR {
                 break;
             }
-            if in_stuck.contains(hash) && !suspects.iter().any(|(_, h)| h == hash) {
+            if stuck_hashes.contains(hash) && !suspects.iter().any(|(_, h)| h == hash) {
                 suspects.push((stage, hash.clone()));
             }
         }
@@ -161,12 +187,33 @@ pub(crate) fn device_removed(device: &ID3D12Device) {
     tracing::error!(
         stuck_lists = stuck.len(),
         unknown_lists = unknown,
-        their_shaders = in_stuck.len(),
+        their_shaders = stuck_hashes.len(),
         suspects = ?suspects,
+        since_last_first_bind = ?since_last_first_bind,
         "hang guard: the card stopped in these lists; the shaders of theirs first bound in the last {} s",
         NEW_FOR.as_secs()
     );
     if suspects.is_empty() {
+        tracing::warn!(
+            "hang guard: none of the shaders first bound in the last {} s is in the stopped list(s); nothing written to the hang file",
+            NEW_FOR.as_secs()
+        );
+        // The summary names only the suspects. Without one, the shaders of the
+        // stopped lists are the only breadcrumb left: log them, bounded.
+        const SHOWN: usize = 1024;
+        let shaders: Vec<String> = in_stuck
+            .iter()
+            .take(SHOWN)
+            .map(|(stage, hash)| format!("{stage}:{hash}"))
+            .collect();
+        if !shaders.is_empty() {
+            tracing::warn!(
+                ?shaders,
+                shown = shaders.len(),
+                total = in_stuck.len(),
+                "hang guard: all the shaders the stopped list(s) bind, as stage:hash"
+            );
+        }
         return;
     }
     let Some(path) = file() else { return };
@@ -243,5 +290,22 @@ mod tests {
         assert!(out.contains_key("1c268875ec1ae9b3"));
         assert!(!out.contains_key("0000000000000001"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipeline_names_give_stage_and_hash() {
+        let pair = |stage: &str, hash: &str| (stage.to_owned(), hash.to_owned());
+        assert_eq!(
+            named_hashes("[vertex 0123456789ABCDEF, pixel fedcba9876543210]"),
+            vec![pair("vertex", "0123456789abcdef"), pair("pixel", "fedcba9876543210")]
+        );
+        // No stage before the hash, or a word that is not a stage: `shader`.
+        assert_eq!(named_hashes("0123456789abcdef"), vec![pair("shader", "0123456789abcdef")]);
+        assert_eq!(
+            named_hashes("[replaced 0123456789abcdef]"),
+            vec![pair("shader", "0123456789abcdef")]
+        );
+        // Words that are not 16 hex digits are not shaders.
+        assert!(named_hashes("[pixel 0123456789abcde, vertex zz23456789abcdef]").is_empty());
     }
 }
