@@ -129,7 +129,7 @@ pub(crate) fn skip_compare_span(copy_start: usize, copy_len: usize, from: usize,
     if lo >= hi {
         return None;
     }
-    let p_lo = (lo & !(PIECE - 1)).max(copy_start);
+    let p_lo = lo & !(PIECE - 1);
     let p_hi = hi.next_multiple_of(PIECE).min(copy_end);
     whole(p_lo, p_hi - p_lo).then_some(p_hi - p_lo)
 }

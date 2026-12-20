@@ -1889,13 +1889,14 @@ fn move_raw_supported() -> bool {
 }
 
 /// Whether read-only buffer SRVs (structured or typed) whose start offset is
-/// dword-aligned (`% 4 == 0`) but not 16-byte-aligned (`% 16 != 0`) are routed
-/// to [`crate::shadow::exact`] (pooled via `exact_pool`) so their raw twin begins
-/// at offset 0 natively in D3D12 instead of failing [`move_raw`] and reading null
-/// (fixes 500-680/frame null middle-LOD tree/prop views on Polaris RX 570/580/590
-/// and RDNA 2).
+/// not 16-byte-aligned (`% 16 != 0`) are routed to [`crate::shadow::exact`]
+/// (pooled via `exact_pool`) so their raw twin begins at offset 0 natively in
+/// D3D12 instead of failing [`move_raw`] and reading null (fixes 500-680/frame
+/// null middle-LOD tree/prop views on Polaris RX 570/580/590 and RDNA 2).
+/// Byte-shifted typed views (`% 4 != 0`) take this route by default in
+/// `view_home`; dword shifts stay opt-in here.
 ///
-/// `VICTORY_EXACT_UNALIGNED_TWINS=0|1`; default OFF (opt-in via `=1`).
+/// `VICTORY_EXACT_UNALIGNED_TWINS=1`; default OFF (opt-in via `=1`).
 pub(crate) fn exact_unaligned_twins_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1929,19 +1930,16 @@ fn view_home(
     }
     let has_raw_twins = victory_shader::emit::raw_views() != 0;
     let reason = off_elements_reason(offset, stride, raw, element, has_raw_twins).or_else(|| {
-        // On GPUs where `move_raw` cannot shift a raw-twin descriptor (Polaris,
-        // RDNA 2), structured/typed SRVs starting off 16 bytes (e.g. tree/prop
-        // middle-LOD culling buffers) would otherwise leave their raw twin null
-        // every frame. Giving CPU-written buffers an `exact_pool` copy puts them
-        // at offset 0 natively; never split a buffer shaders write (`written()`),
-        // or the SRV would miss GPU UAV output and read stale data.
-        (!unordered
-            && !shadow.written()
-            && !offset.is_multiple_of(16)
-            && offset.is_multiple_of(4)
-            && (stride > 0 || (!raw && element > 0))
-            && has_raw_twins
-            && exact_unaligned_twins_on())
+        super::exact_route(
+            offset,
+            stride,
+            raw,
+            element,
+            unordered,
+            shadow.written(),
+            has_raw_twins,
+            exact_unaligned_twins_on(),
+        )
         .then_some(if stride > 0 { 1 } else { 3 })
     });
     let Some(reason) = reason else {
@@ -2586,8 +2584,8 @@ impl HostHeap {
     #[inline]
     fn table_word(&self, index: u32, word: u32) {
         // The twin's shift rides in bits the stride never reaches
-        // ([`TWIN_BY_BITS`]); it goes to its own table, the rest as before.
-        self.table_shift(index, ((word & TWIN_BY_BITS) >> TWIN_BY_SHIFT) * 4);
+        // ([`TWIN_BY_BITS`], in bytes); it goes to its own table, the rest as before.
+        self.table_shift(index, (word & TWIN_BY_BITS) >> TWIN_BY_SHIFT);
         let word = word & !TWIN_BY_BITS;
         if index < self.count || !victory_shader::emit::table_slot_words() {
             return;
@@ -2602,7 +2600,7 @@ impl HostHeap {
         }
     }
 
-    /// Enters `shift` (0, 4, 8 or 12 bytes) for slot `index` in the table of
+    /// Enters `shift` (0 to 15 bytes) for slot `index` in the table of
     /// view shifts (`victory_shader::emit::VIEW_SHIFTS`): how far before the
     /// console's view the raw twin there begins ([`TWIN_BY`]). Stored only
     /// when it changes.
@@ -2611,11 +2609,11 @@ impl HostHeap {
         let Some(held) = self.shifts_held.get(index as usize) else {
             return;
         };
-        let quarter = (shift / 4) as u8;
-        if held.load(std::sync::atomic::Ordering::Relaxed) == quarter {
+        let bytes = shift as u8;
+        if held.load(std::sync::atomic::Ordering::Relaxed) == bytes {
             return;
         }
-        held.store(quarter, std::sync::atomic::Ordering::Relaxed);
+        held.store(bytes, std::sync::atomic::Ordering::Relaxed);
         if let Some((_, _, data)) = &self.strides {
             let at = (*data + victory_shader::emit::VIEW_SHIFTS as usize) as *mut u32;
             // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`, `index` below
@@ -2828,9 +2826,31 @@ impl HostHeap {
     /// and those made due (the latter, if `due`).
     fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool) -> [usize; 3] {
         use std::sync::atomic::Ordering::Relaxed;
+        // A write reported at one view of a page is a write at every view
+        // showing it: expand each range to the aliases shown_elsewhere
+        // names, so a texture filled through another view is found too.
+        let mut expanded: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges {
+            expanded.push((start, end));
+            for (page, aliases) in crate::inplace::shown_elsewhere(start as usize, end as usize) {
+                let lo = page as u64;
+                let hi = (lo + (64 << 10)).min(end);
+                let from = start.max(lo);
+                if from >= hi {
+                    continue;
+                }
+                for at in aliases {
+                    let at = at as u64 + (from - lo);
+                    expanded.push((at, at + (hi - from)));
+                }
+            }
+        }
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+            expanded
+                .iter()
+                .flat_map(|&(start, end)| placed.slots_holding(start, end))
+                .collect()
         };
         slots.sort_unstable();
         slots.dedup();
@@ -3294,8 +3314,13 @@ impl HostHeap {
                         drop(_made);
                         FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip { after: pending, ..f });
                         continue;
-                    } else if pending == u64::MAX && waited < 4 {
+                    } else if pending == u64::MAX && waited < 12 {
                         drop(_made);
+                        // No upload claimed yet: ask the texture pass for it once,
+                        // and show the slot once it has landed, up to 12 frames.
+                        if f.late.is_none() {
+                            self.texture_slot_queue_now(f.index);
+                        }
                         FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
                             after: finished.saturating_add(1),
                             late: f.late.or_else(|| Some(crate::frame::current())),
@@ -5888,11 +5913,11 @@ thread_local! {
 /// [`HostHeap::table_word`]: bits no stride (at most 2,048) or kind (bits 30
 /// and 31) uses.
 const TWIN_BY_SHIFT: u32 = 26;
-const TWIN_BY_BITS: u32 = 3 << TWIN_BY_SHIFT;
+const TWIN_BY_BITS: u32 = 0xF << TWIN_BY_SHIFT;
 
 /// [`TWIN_BY`] of the view just made, as slot word bits ([`TWIN_BY_BITS`]).
 fn twin_by_bits() -> u32 {
-    (TWIN_BY.with(std::cell::Cell::get) / 4) << TWIN_BY_SHIFT & TWIN_BY_BITS
+    (TWIN_BY.with(std::cell::Cell::get) & 0xF) << TWIN_BY_SHIFT
 }
 
 /// [`TWIN_BY`] of the view just made, in bytes.
@@ -6174,7 +6199,7 @@ fn buffer_srv(
                 let allowed = beside_for(twin, by, false)
                     && (staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) || srv_twin_kind(was_structured, raw, by));
                 if !(allowed && move_raw(twin, start, count.saturating_mul(4), by)) {
-                    if twin_shift_live() && by.is_multiple_of(4) {
+                    if twin_shift_live() {
                         // Kept on the 16 bytes below; shaders add `by`.
                         TWINS_SHIFTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         TWIN_BY.with(|c| c.set(by));
@@ -6308,7 +6333,7 @@ fn buffer_uav(
             if by > 0 {
                 let allowed = beside_for(twin, by, true);
                 if !(allowed && move_raw(twin, start, count.saturating_mul(4), by)) {
-                    if twin_shift_live() && by.is_multiple_of(4) {
+                    if twin_shift_live() {
                         // Kept on the 16 bytes below; shaders add `by`.
                         TWINS_SHIFTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         TWIN_BY.with(|c| c.set(by));
@@ -8179,8 +8204,13 @@ mod tests {
         assert_eq!(table[at + 14..at + 18], [0x1234_5600, 0x42, 0, 0]);
         assert_eq!(table[at + 12..at + 14], [0xdead_beef; 2], "slot 6 untouched");
         let last = at + 2 * (SLOT_STRIDES_COUNT as usize - 1);
-        assert_eq!(table[last..], [0x1234_5600, 0x42]);
-        assert_eq!(table[..at].iter().filter(|&&w| w != 0xdead_beef).count(), 0, "the strides untouched");
+        assert_eq!(table[last..last + 2], [0x1234_5600, 0x42]);
+        assert!(table[last + 2..].iter().all(|&w| w == 0xdead_beef));
+        assert_eq!(
+            table[..at].iter().filter(|&&w| w != 0xdead_beef).count(),
+            0,
+            "the strides untouched"
+        );
     }
 
     /// Typed buffer views of integer formats are marked in the table of
