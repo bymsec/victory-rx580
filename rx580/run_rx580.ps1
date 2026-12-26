@@ -16,8 +16,8 @@ param(
     [switch]$KeepQuality,    # no LOD / shadow / effect cuts
     [int]$Fg = 0,            # 2 or 3: frame generation on a second GPU (Intel iGPU); the menu's Frame generation item switches it while running
     [switch]$NoMenu,         # do not start the mod menu (Numpad 0 shows and hides it)
-    [double]$MaxGB = 27,     # the game is closed above this much private memory
-    [double]$MinFreeGB = 1.5,
+    [double]$MaxGB = 13,     # 16 GB RAM systems: close early before memory pressure becomes dangerous
+    [double]$MinFreeGB = 2.5,
     [switch]$DryRun,
     [switch]$IndexedMesh    # opt-in test: indexed emulated mesh submission
 )
