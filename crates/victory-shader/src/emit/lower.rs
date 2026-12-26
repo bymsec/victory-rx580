@@ -2524,6 +2524,13 @@ pub fn emu_vs_cull_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EMU_VS_CULL").is_some_and(|v| v == "1"))
 }
 
+/// Whether a mesh group's output layout can use the compact indexed-emulation path.
+/// Per-primitive outputs need the legacy corner layout; the indexed path's
+/// vertex-ID packing currently has a 512-vertex bound.
+fn indexed_mesh_layout_supported(prim_dwords: u32, max_vertices: u32) -> bool {
+    prim_dwords == 0 && max_vertices <= 512
+}
+
 /// `VICTORY_EMU_INDEXED=1` (off by default): emulated mesh groups without
 /// per-primitive outputs also write an index list, and their draws are
 /// indexed (one vertex shader run a vertex, not one a corner of every
@@ -3625,7 +3632,7 @@ impl<'a> Lower<'a> {
                         .unwrap_or(0)
                 };
                 let prim_dwords = vectors(&x.prims) * 4;
-                let indexed = emu_indexed_on() && prim_dwords == 0 && ms.max_vertices <= 512;
+                let indexed = emu_indexed_on() && indexed_mesh_layout_supported(prim_dwords, ms.max_vertices);
                 // Mesh as vertex shader: a slot holds its group's id, no vertices.
                 let (vert_slots, vertex_dwords) = if MESH_IDX.get() {
                     (Vec::new(), 0)
@@ -17780,6 +17787,15 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn indexed_mesh_layout_eligibility_keeps_primitive_outputs_on_legacy_path() {
+        assert!(super::indexed_mesh_layout_supported(0, 1));
+        assert!(super::indexed_mesh_layout_supported(0, 512));
+        assert!(!super::indexed_mesh_layout_supported(0, 513));
+        assert!(!super::indexed_mesh_layout_supported(1, 1));
+        assert!(!super::indexed_mesh_layout_supported(4, 512));
+    }
 
     #[test]
     fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {
