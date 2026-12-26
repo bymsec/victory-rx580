@@ -3632,7 +3632,8 @@ impl<'a> Lower<'a> {
                         .unwrap_or(0)
                 };
                 let prim_dwords = vectors(&x.prims) * 4;
-                let indexed = emu_indexed_on() && indexed_mesh_layout_supported(prim_dwords, ms.max_vertices);
+                let indexed =
+                    emu_indexed_on() && indexed_mesh_layout_supported(prim_dwords, ms.max_vertices);
                 // Mesh as vertex shader: a slot holds its group's id, no vertices.
                 let (vert_slots, vertex_dwords) = if MESH_IDX.get() {
                     (Vec::new(), 0)
