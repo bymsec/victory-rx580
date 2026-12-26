@@ -27,7 +27,7 @@ $game = Join-Path $GameDir 'game_scarlett_master.exe'
 if (-not (Test-Path $game)) { throw "Oyun dosyası bulunamadı: $GameDir klasöründe game_scarlett_master.exe yok." }
 if (-not (Test-Path $Exe)) { throw "victory.exe bulunamadı: $Exe. ZIP'i tamamen çıkardığından emin ol." }
 $d3d12Core = Join-Path (Split-Path -Parent $Exe) 'D3D12\D3D12Core.dll'
-if (-not (Test-Path $d3d12Core)) {
+if (-not $DryRun -and -not (Test-Path $d3d12Core)) {
     throw "D3D12Core.dll eksik: $d3d12Core. Resmi Microsoft DirectX Agility SDK dosyasını bu konuma koy."
 }
 if (-not $DryRun -and (Get-Process victory -ErrorAction SilentlyContinue)) { throw 'Oyun zaten çalışıyor. Önce açık oyunu kapat.' }
