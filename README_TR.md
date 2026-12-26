@@ -4,43 +4,40 @@ Bu depo, kendi yasal oyun dosyalarını kullanan Windows deneme başlatıcısıd
 
 ## Önemli: bu bilgisayarda hemen çalıştırma
 
-Bu sürümün mevcut teknik notlarında oyun sırasında yaklaşık **20–23 GB RAM kullanımı** ölçülmüş. Bu nedenle **16 GB RAM'li bilgisayarda güvenli ve kararlı çalışacağı söylenemez**. Bu dalda başlatıcının bellek koruması varsayılan olarak oyun özel belleği 13 GB'ı aşarsa veya boş fiziksel bellek 2,5 GB'ın altına inerse oyunu kapatır. Bu, donma riskini azaltmak içindir; sorunsuz çalışmayı garanti etmez ve oyun erken kapanabilir. Ekran kartı sürücüsünün sıfırlanması veya bilgisayarın kilitlenmesi riski de raporlanmıştır. Deneme öncesi açık çalışmalarını kaydet.
+Bu sürümün mevcut teknik notlarında oyun sırasında yaklaşık **20–23 GB RAM kullanımı** ölçülmüş. Bu nedenle **16 GB RAM'li bilgisayarda güvenli ve kararlı çalışacağı söylenemez**. Bellek koruması oyun özel belleği 13 GB'ı aşarsa veya boş fiziksel bellek 2,5 GB'ın altına inerse oyunu kapatır. Bu, donma riskini azaltmak içindir; sorunsuz çalışmayı garanti etmez ve oyun erken kapanabilir. Ekran kartı sürücüsünün sıfırlanması veya bilgisayarın kilitlenmesi riski de raporlanmıştır. Deneme öncesi açık çalışmalarını kaydet.
 
-RX 580 8 GB için yapılan önceki ölçümler tek bilgisayardan ve tek oturumlardan geliyor; FPS garantisi değildir. Bu depodaki IndexedMesh seçeneğinin FPS kazancı henüz doğrulanmış değil.
+RX 580 8 GB için yapılan önceki ölçümler tek bilgisayardan ve tek oturumlardan geliyor; FPS garantisi değildir. IndexedMesh seçeneğinin FPS kazancı henüz doğrulanmış değil.
 
 ## Gerekenler
 
 - Windows 10/11, 64 bit
 - RX 580 8 GB (diğer kartlar doğrulanmadı)
 - Oyunun sana ait dosyaları; oyun klasöründe `game_scarlett_master.exe` bulunmalı
-- Rust kararlı araç zinciri ve MSVC C++ derleme araçları
-- Mod menüsü için .NET 8
+- Resmi Microsoft DirectX Agility SDK'dan edinilen `D3D12Core.dll`
+- Mod menüsü pakete dahil; ayrıca .NET SDK kurman gerekmez
 
 ## Windows paketi
 
-GitHub Actions derlemesi tamamlandığında `Windows Türkçe paket` işinin `OldWolf-RX580-Turkce` adlı çıktısında ZIP paketi bulunur. Pakette Windows başlatıcısı, Türkçe mod menüsü, gerekli atlama listeleri ve bu kılavuz bulunur. Oyun dosyaları ve `D3D12Core.dll` lisans ve dağıtım nedeniyle pakete eklenmez. `D3D12Core.dll` dosyasını resmi Microsoft DirectX Agility SDK kaynağından edinip paketteki `D3D12` klasörüne koymalısın.
+GitHub Actions derlemesi tamamlandığında `victory-rx580-windows-x64-Turkce` adlı ZIP paketi oluşur. Pakette Windows başlatıcısı, Türkçe mod menüsü, gerekli atlama listeleri ve bu kılavuz bulunur. Oyun dosyaları ve `D3D12Core.dll` pakete eklenmez. `D3D12Core.dll` dosyasını resmi Microsoft DirectX Agility SDK kaynağından edinip paketteki `target\release\D3D12` klasörüne koymalısın.
 
 ## Başlatıcıyı kullanma
 
-Başlatıcıyı yönetici olarak çalıştırma. Oyun klasörünü doğrudan `game_scarlett_master.exe` dosyasını içeren klasör olarak seç.
+1. ZIP dosyasını tamamen normal bir klasöre çıkar.
+2. `D3D12Core.dll` dosyasını `target\release\D3D12` klasörüne koy.
+3. **`Baslat-RX580.bat`** dosyasına çift tıkla.
+4. Oyun klasörünün tam yolunu yaz. Bu klasörde `game_scarlett_master.exe` bulunmalı.
+5. Başlatıcı gerekli dosyaları kontrol eder ve oyunu çalıştırır.
 
-PowerShell örneği:
+Başlatıcıyı yönetici olarak çalıştırma. Oyun dosyaları bu pakete dahil değildir.
 
+Elle PowerShell kullanmak istersen:
 ```powershell
 .\rx580\run_rx580.ps1 -GameDir "D:\Oyun\oyun-klasoru"
 ```
 
-Deneysel IndexedMesh karşılaştırması:
+Deneysel IndexedMesh karşılaştırması için komutun sonuna `-IndexedMesh` eklenir. Aynı sahne ve çözünürlükte karşılaştırmadan FPS artışı olduğu kabul edilmemeli.
 
-```powershell
-.\rx580\run_rx580.ps1 -GameDir "D:\Oyun\oyun-klasoru" -IndexedMesh
-```
-
-IndexedMesh seçeneği varsayılan olarak kapalıdır. Aynı sahne ve çözünürlükte normal ve deneysel çalıştırmayı karşılaştırmadan FPS artışı olduğu kabul edilmemeli.
-
-## Oyun içi menüyü Türkçe yapma
-
-Mod menüsü Türkçe dil seçeneğini destekliyor. Menü ilk açılışta artık **Türkçe** gelir. Daha önce dil seçimini kaydettiysen o tercih korunur. İstersen **Araçlar → Dil** bölümünden değiştirebilirsin.
+## Oyun içi menü
 
 - Menü aç/kapat: 0 veya F8
 - Yukarı/aşağı: ok tuşları
@@ -57,4 +54,4 @@ Mod menüsü Türkçe dil seçeneğini destekliyor. Menü ilk açılışta artı
 
 ## Geliştirme durumu
 
-Windows derleme kontrolünün geçmesi oyunun çalıştığını veya FPS'nin arttığını kanıtlamaz. Tam test ve gerçek RX 580 üzerinde aynı sahne A/B ölçümü yapılmadan bu sürüm kararlı olarak sunulmayacak.
+Windows derlemesinin geçmesi oyunun çalıştığını veya FPS'nin arttığını kanıtlamaz. Gerçek RX 580 üzerinde aynı sahnede A/B testi yapılmadan sürüm kararlı sayılmaz.
