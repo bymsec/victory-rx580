@@ -22,9 +22,9 @@ param(
     [switch]$IndexedMesh    # opt-in test: indexed emulated mesh submission
 )
 $game = Join-Path $GameDir 'game_scarlett_master.exe'
-if (-not (Test-Path $game)) { throw "no game_scarlett_master.exe in $GameDir" }
-if (-not (Test-Path $Exe)) { throw "no $Exe, build it first: cargo build --release" }
-if (-not $DryRun -and (Get-Process victory -ErrorAction SilentlyContinue)) { throw 'already running' }
+if (-not (Test-Path $game)) { throw "Oyun dosyası bulunamadı: $GameDir klasöründe game_scarlett_master.exe yok." }
+if (-not (Test-Path $Exe)) { throw "Başlatıcı bulunamadı: $Exe. Önce Windows sürümünün derlenmesi gerekiyor." }
+if (-not $DryRun -and (Get-Process victory -ErrorAction SilentlyContinue)) { throw 'Oyun zaten çalışıyor. Önce açık oyunu kapat.' }
 
 Get-ChildItem Env:VICTORY_* | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 $settings = @{
@@ -116,10 +116,10 @@ $env:VICTORY_SKIP_FILE = $skipFile
 
 if (-not $DryRun -and -not $NoMenu) {
     $menu = Join-Path $PSScriptRoot 'modmenu\bin\Release\net8.0-windows\modmenu.exe'
-    if (Test-Path $menu) { Start-Process $menu } else { "no mod menu: dotnet build rx580\modmenu -c Release (.NET 8 SDK)" }
+    if (Test-Path $menu) { Start-Process $menu } else { "Mod menü bulunamadı. .NET 8 SDK ile rx580\modmenu projesi derlenmeli." }
 }
 if (-not $DryRun) {
-    # memory watchdog: a run can take 20 GB and more
+    # Bellek koruması: oyun 20 GB veya daha fazla bellek kullanabilir.
     $watch = Start-Job -ArgumentList $MaxGB, $MinFreeGB -ScriptBlock {
         param($maxGB, $minFreeGB)
         Start-Sleep 5
