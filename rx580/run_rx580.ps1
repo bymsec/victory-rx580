@@ -18,7 +18,8 @@ param(
     [switch]$NoMenu,         # do not start the mod menu (Numpad 0 shows and hides it)
     [double]$MaxGB = 27,     # the game is closed above this much private memory
     [double]$MinFreeGB = 1.5,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$IndexedMesh    # opt-in test: indexed emulated mesh submission
 )
 $game = Join-Path $GameDir 'game_scarlett_master.exe'
 if (-not (Test-Path $game)) { throw "no game_scarlett_master.exe in $GameDir" }
@@ -41,6 +42,10 @@ $settings = @{
     MAP_THREADS = '1'; TITLE_HIGHEST = '-1'; THIN = '1'; THIN_THREADS = '4'; LAND_THREADS = '2'; PIPELINE_BOOK = '1'
 }
 foreach ($k in $settings.Keys) { Set-Item "Env:VICTORY_$k" $settings[$k] }
+if ($IndexedMesh) {
+    $env:VICTORY_MESH_VS = '1'
+    $env:VICTORY_EMU_INDEXED = '1'
+}
 if (-not $Sound) { $env:VICTORY_AUDIO = 'off' }
 if ($Fg -ge 2) { $env:VICTORY_IGPU_FG = "$Fg" }
 if ($FidelityFxDir) { $env:VICTORY_FIDELITYFX_DIR = $FidelityFxDir }
