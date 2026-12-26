@@ -52,7 +52,7 @@ jobs:
 
           1. Extract this archive to a writable folder.
           2. Build/use your own game installation; no game files are included.
-          3. Put the required D3D12Core.dll in a D3D12 folder next to your game executable.
+          3. Put the required D3D12Core.dll in target/release/D3D12 next to victory.exe.
           4. Open PowerShell in the extracted folder and run:
              .\rx580\run_rx580.ps1 -GameDir "YOUR_GAME_FOLDER"
           5. For the experimental indexed-mesh A/B test, add -IndexedMesh.
@@ -66,9 +66,9 @@ jobs:
 
           1. ZIP dosyasını yazma iznin olan bir klasöre çıkar.
           2. Kendi oyun klasörünü kullan; oyun dosyaları pakete dahil değildir.
-          3. Resmi Microsoft DirectX Agility SDK kaynağından edindiğin D3D12Core.dll dosyasını target\\release\\D3D12 klasörüne koy.
+          3. Resmi Microsoft DirectX Agility SDK kaynağından edindiğin D3D12Core.dll dosyasını target\release\D3D12 klasörüne koy.
           4. PowerShell'i yönetici olarak açmadan paket klasöründe şu komutu çalıştır:
-             .\\rx580\\run_rx580.ps1 -GameDir \\\"OYUN_KLASORUN\\\"
+             .\rx580\run_rx580.ps1 -GameDir "OYUN_KLASORUN"
           5. Deneysel IndexedMesh A/B testi için komutun sonuna -IndexedMesh ekle. Aynı sahnede karşılaştır; FPS artışı garanti değildir.
 
           UYARI: RX 580 deneyseldir. Sürücü sıfırlanması ve sistem kararsızlığı yaşanabilir. 16 GB RAM'de oyun belleği 13 GB'ı veya boş RAM 2,5 GB altını geçerse koruma oyunu kapatır. Önce çalışmalarını kaydet ve README_TR.md dosyasını oku.
