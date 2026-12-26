@@ -1,3 +1,5 @@
+> **Türkçe kullanım kılavuzu:** [README_TR.md](README_TR.md)
+
 # Old Wolf: GTA VI on PC with an old GPU (RX 580)
 
 **Old Wolf** is a free Windows launcher that runs your own copy of the Xbox Series version of GTA VI on a PC, tuned for older graphics cards like the **AMD Radeon RX 580 8 GB**. You click **Play**, it starts the game with the right settings.
