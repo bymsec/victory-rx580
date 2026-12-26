@@ -5,6 +5,10 @@ on:
     branches: ["rx580-indexed-mesh-test"]
   workflow_dispatch:
 
+concurrency:
+  group: windows-package-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
