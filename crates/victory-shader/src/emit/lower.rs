@@ -2528,7 +2528,7 @@ pub fn emu_vs_cull_on() -> bool {
 /// Per-primitive outputs need the legacy corner layout; the indexed path's
 /// vertex-ID packing currently has a 512-vertex bound.
 fn indexed_mesh_layout_supported(prim_dwords: u32, max_vertices: u32) -> bool {
-    prim_dwords == 0 && max_vertices <= 512
+    prim_dwords == 0 && (1..=512).contains(&max_vertices)
 }
 
 /// `VICTORY_EMU_INDEXED=1` (off by default): emulated mesh groups without
@@ -17791,6 +17791,7 @@ mod tests {
 
     #[test]
     fn indexed_mesh_layout_eligibility_keeps_primitive_outputs_on_legacy_path() {
+        assert!(!super::indexed_mesh_layout_supported(0, 0));
         assert!(super::indexed_mesh_layout_supported(0, 1));
         assert!(super::indexed_mesh_layout_supported(0, 512));
         assert!(!super::indexed_mesh_layout_supported(0, 513));
