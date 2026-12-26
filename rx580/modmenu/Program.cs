@@ -245,7 +245,7 @@ class Menu : Form
     long prepFinishToken, prepMade, prepTotal, prepPending, prepEtaS = -1, prepDxCacheMb;
     string prepState = "";
     bool prepSeen, prepBg = true, prepCapped;
-    string lang = "en";
+    string lang = "tr"; // Türkçe ilk açılış dili; kullanıcının kaydettiği dil korunur.
     bool Rtl => Loc.IsRtl(lang);
     long modBase, modSize, cacheFiles = -1, cacheBytes;
     float ms;
