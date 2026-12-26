@@ -106,3 +106,8 @@ cargo test -p victory-gpu --lib igpu_fg::tests
 cargo test -p victory-gpu --lib panel::tests
 cargo test -p victory-hle --lib lifecycle
 ```
+
+
+## Automated verification
+
+The `Windows Rust checks` GitHub Actions workflow runs `cargo check --workspace --locked` and `cargo test --workspace --locked` on Windows x64 for pushes to `rx580-*` branches. A green workflow is compile/test evidence only; the opt-in `-IndexedMesh` path still requires an in-game A/B run on the target RX 580.
