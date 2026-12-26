@@ -15,7 +15,7 @@ permissions:
 jobs:
   build:
     name: Windows x64 Türkçe derleme ve paket
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - name: Checkout
