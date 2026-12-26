@@ -1,4 +1,4 @@
-name: RX580 Windows build
+name: Windows Türkçe paket
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Build RX580 package (Windows x64)
+    name: Windows x64 Türkçe derleme ve paket
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -40,10 +40,12 @@ jobs:
       - name: Assemble portable folder
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist/target/release | Out-Null
+          New-Item -ItemType Directory -Force dist/target/release/D3D12 | Out-Null
           Copy-Item target/release/victory.exe dist/target/release/victory.exe
           Copy-Item rx580/run_rx580.ps1 dist/rx580/run_rx580.ps1
           Copy-Item rx580/NOTES.md dist/rx580/NOTES.md
+          Copy-Item README_TR.md dist/README_TR.md
+          Copy-Item LICENSE dist/LICENSE
           Copy-Item rx580/skip dist/rx580/skip -Recurse
           @'
           RX580 VIctory package
@@ -58,13 +60,25 @@ jobs:
 
           Do not run PowerShell as Administrator. Save your work before testing; this fork is experimental
           and may cause driver resets or system instability. Read rx580/NOTES.md first.
-          '@ | Set-Content dist/README-RX580.txt
-          Compress-Archive -Path dist/* -DestinationPath victory-rx580-windows-x64.zip -Force
+          '@ | Set-Content dist/README-RX580.txt -Encoding UTF8
+          @'
+          TÜRKÇE KURULUM
+
+          1. ZIP dosyasını yazma iznin olan bir klasöre çıkar.
+          2. Kendi oyun klasörünü kullan; oyun dosyaları pakete dahil değildir.
+          3. Resmi Microsoft DirectX Agility SDK kaynağından edindiğin D3D12Core.dll dosyasını target\\release\\D3D12 klasörüne koy.
+          4. PowerShell'i yönetici olarak açmadan paket klasöründe şu komutu çalıştır:
+             .\\rx580\\run_rx580.ps1 -GameDir \\\"OYUN_KLASORUN\\\"
+          5. Deneysel IndexedMesh A/B testi için komutun sonuna -IndexedMesh ekle. Aynı sahnede karşılaştır; FPS artışı garanti değildir.
+
+          UYARI: RX 580 deneyseldir. Sürücü sıfırlanması ve sistem kararsızlığı yaşanabilir. 16 GB RAM'de oyun belleği 13 GB'ı veya boş RAM 2,5 GB altını geçerse koruma oyunu kapatır. Önce çalışmalarını kaydet ve README_TR.md dosyasını oku.
+          '@ | Set-Content dist/KURULUM.txt -Encoding UTF8
+          Compress-Archive -Path dist/* -DestinationPath victory-rx580-windows-x64-Turkce.zip -Force
 
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
-          name: victory-rx580-windows-x64
-          path: victory-rx580-windows-x64.zip
+          name: victory-rx580-windows-x64-Turkce
+          path: victory-rx580-windows-x64-Turkce.zip
           if-no-files-found: error
           retention-days: 14
