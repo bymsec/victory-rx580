@@ -3,9 +3,11 @@ name: Windows Rust checks
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main, "rx580-*"]
   workflow_dispatch:
+
+concurrency:
+  group: windows-check-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
