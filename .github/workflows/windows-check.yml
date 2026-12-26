@@ -1,0 +1,33 @@
+name: Windows Rust baseline checks
+
+on:
+  push:
+    branches: ["rx580-main-baseline-check"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: cargo check (Windows x64 baseline)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace
+        run: cargo check --workspace --locked
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
