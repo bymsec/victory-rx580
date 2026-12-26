@@ -4,7 +4,7 @@ Bu depo, kendi yasal oyun dosyalarını kullanan Windows deneme başlatıcısıd
 
 ## Önemli: bu bilgisayarda hemen çalıştırma
 
-Bu sürümün mevcut teknik notlarında oyun sırasında yaklaşık **20–23 GB RAM kullanımı** ölçülmüş. Bu nedenle **16 GB RAM'li bilgisayarda güvenli ve kararlı çalışacağı söylenemez**. Bellek koruması Windows'un donmasını azaltmaya çalışır; sorunsuz çalışmayı garanti etmez. Ekran kartı sürücüsünün sıfırlanması veya bilgisayarın kilitlenmesi riski de raporlanmıştır. Deneme öncesi açık çalışmalarını kaydet.
+Bu sürümün mevcut teknik notlarında oyun sırasında yaklaşık **20–23 GB RAM kullanımı** ölçülmüş. Bu nedenle **16 GB RAM'li bilgisayarda güvenli ve kararlı çalışacağı söylenemez**. Bu dalda başlatıcının bellek koruması varsayılan olarak oyun özel belleği 13 GB'ı aşarsa veya boş fiziksel bellek 2,5 GB'ın altına inerse oyunu kapatır. Bu, donma riskini azaltmak içindir; sorunsuz çalışmayı garanti etmez ve oyun erken kapanabilir. Ekran kartı sürücüsünün sıfırlanması veya bilgisayarın kilitlenmesi riski de raporlanmıştır. Deneme öncesi açık çalışmalarını kaydet.
 
 RX 580 8 GB için yapılan önceki ölçümler tek bilgisayardan ve tek oturumlardan geliyor; FPS garantisi değildir. Bu depodaki IndexedMesh seçeneğinin FPS kazancı henüz doğrulanmış değil.
 
@@ -15,6 +15,10 @@ RX 580 8 GB için yapılan önceki ölçümler tek bilgisayardan ve tek oturumla
 - Oyunun sana ait dosyaları; oyun klasöründe `game_scarlett_master.exe` bulunmalı
 - Rust kararlı araç zinciri ve MSVC C++ derleme araçları
 - Mod menüsü için .NET 8
+
+## Windows paketi
+
+GitHub Actions derlemesi tamamlandığında `Windows Türkçe paket` işinin `OldWolf-RX580-Turkce` adlı çıktısında ZIP paketi bulunur. Pakette Windows başlatıcısı, Türkçe mod menüsü, gerekli atlama listeleri ve bu kılavuz bulunur. Oyun dosyaları ve `D3D12Core.dll` lisans ve dağıtım nedeniyle pakete eklenmez. `D3D12Core.dll` dosyasını resmi Microsoft DirectX Agility SDK kaynağından edinip paketteki `D3D12` klasörüne koymalısın.
 
 ## Başlatıcıyı kullanma
 
@@ -36,7 +40,7 @@ IndexedMesh seçeneği varsayılan olarak kapalıdır. Aynı sahne ve çözünü
 
 ## Oyun içi menüyü Türkçe yapma
 
-Mod menüsü Türkçe dil seçeneğini destekliyor. Menü açıldıktan sonra **Tools (Araçlar)** sayfasına girip **Language / Dil** seçeneğinden **Türkçe**'yi seç. Seçim kaydedilir.
+Mod menüsü Türkçe dil seçeneğini destekliyor. Menü ilk açılışta artık **Türkçe** gelir. Daha önce dil seçimini kaydettiysen o tercih korunur. İstersen **Araçlar → Dil** bölümünden değiştirebilirsin.
 
 - Menü aç/kapat: 0 veya F8
 - Yukarı/aşağı: ok tuşları
