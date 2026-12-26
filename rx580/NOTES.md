@@ -51,6 +51,16 @@ The skip groups (`rx580/skip`) hold shader hashes only. Where they came from: th
 
 That is the configuration behind the last row above (5 to 9 fps at 1080p output, 2/3 render scale). It turns sun shadows, sound decoding and many quality settings off; see the switches at the top of the file. The quality patches follow ToLIManl/VIctory-Hydra's engine.rs.
 
+### Experimental indexed mesh path
+
+The launcher also has an opt-in A/B test switch:
+
+```powershell
+.\\rx580\\run_rx580.ps1 -GameDir D:\\path\\to\\game -IndexedMesh
+```
+
+This sets `VICTORY_EMU_INDEXED=1` (and explicitly keeps `VICTORY_MESH_VS=1`). It is **off by default**, so the existing launch behavior is unchanged unless `-IndexedMesh` is supplied. The shader path applies only to emulated mesh groups without per-primitive outputs and with at most 512 vertices; `VICTORY_PASCAL_BARY=1` disables indexed mode. Treat this as an experimental comparison, not a guaranteed FPS improvement: compare the same scene and resolution with and without the switch, and watch for visual corruption, hangs, or driver resets. Save work before testing.
+
 ## What is on top of Simo's source
 
 | Change | Switch |
