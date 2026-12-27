@@ -47,8 +47,9 @@ internal sealed class MainForm : Form
     public MainForm()
     {
         Text = "VICTORY CONTROL  |  RX 580 EDITION";
-        MinimumSize = new Size(1080, 650);
-        Size = new Size(1120, 760);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        MinimumSize = new Size(960, 700);
+        Size = new Size(1280, 860);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Bg;
         ForeColor = Color.White;
@@ -66,100 +67,158 @@ internal sealed class MainForm : Form
 
     private void BuildUi()
     {
-        var shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Bg };
-        shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 224));
+        // Responsive layout: avoid absolute positioning so Windows DPI/scaling cannot overlap controls.
+        var shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Bg, Margin = Padding.Empty };
+        shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 230));
         shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         Controls.Add(shell);
 
-        var side = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(14, 22, 35), Padding = new Padding(22, 24, 22, 24) };
+        var side = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(14, 22, 35), Padding = new Padding(20) };
         shell.Controls.Add(side, 0, 0);
-        var brand = new Label { Text = "V I C T O R Y", ForeColor = Accent, Font = new Font("Segoe UI", 17, FontStyle.Bold), AutoSize = true, Location = new Point(18, 28) };
-        side.Controls.Add(brand);
-        var edition = new Label { Text = "RX 580 CONTROL", ForeColor = Muted, Font = new Font("Segoe UI", 9, FontStyle.Bold), AutoSize = true, Location = new Point(20, 62) };
-        side.Controls.Add(edition);
-        var sideLine = new Panel { BackColor = Color.FromArgb(38, 55, 73), Height = 1, Width = 175, Location = new Point(18, 100) };
-        side.Controls.Add(sideLine);
-        var sideInfo = new Label { Text = "PERFORMANS\n\n• 720p FPS profili\n• 1080p kalite profili\n• Bellek koruması\n• Güvenli ön kontrol\n\n\nSİSTEM\n\n• Yönetici izni gerekmez\n• Oyun dosyaları değiştirilmez\n• Ayarlar ayrı başlatıcıdan uygulanır", ForeColor = Muted, Font = new Font("Segoe UI", 9.5f), AutoSize = true, Location = new Point(20, 125) };
-        side.Controls.Add(sideInfo);
-        var version = new Label { Text = "V1.0  •  WINDOWS X64", ForeColor = Color.FromArgb(86, 105, 126), Font = new Font("Segoe UI", 8, FontStyle.Bold), AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Bottom, Location = new Point(20, 690) };
-        side.Controls.Add(version);
+        var sideLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, BackColor = side.BackColor };
+        sideLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        sideLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        sideLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        sideLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        side.Controls.Add(sideLayout);
+        sideLayout.Controls.Add(new Label { Text = "VICTORY", ForeColor = Accent, Font = new Font("Segoe UI", 19, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
+        sideLayout.Controls.Add(new Label { Text = "RX 580 CONTROL", ForeColor = Muted, Font = new Font("Segoe UI", 9, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, 0, 1);
+        sideLayout.Controls.Add(new Label {
+            Text = "PERFORMANS PROFİLLERİ\n\n• 720p FPS öncelikli\n• 1080p kalite profili\n• Bellek koruması\n• Güvenli ön kontrol\n\n\nSİSTEM\n\n• Yönetici izni gerekmez\n• Oyun dosyaları değiştirilmez\n• Ayarlar başlatıcıdan uygulanır",
+            ForeColor = Muted, Font = new Font("Segoe UI", 9.5f), Dock = DockStyle.Fill, AutoSize = false
+        }, 0, 2);
+        sideLayout.Controls.Add(new Label { Text = "V1.1  •  WINDOWS X64", ForeColor = Color.FromArgb(86, 105, 126), Font = new Font("Segoe UI", 8, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.BottomLeft }, 0, 3);
 
-        var main = new Panel { Dock = DockStyle.Fill, Padding = new Padding(28, 22, 28, 20), BackColor = Bg, AutoScroll = true };
+        var main = new Panel { Dock = DockStyle.Fill, Padding = new Padding(24, 18, 24, 18), BackColor = Bg };
         shell.Controls.Add(main, 1, 0);
-        var heading = new Label { Text = "Oyun kontrol merkezi", Font = new Font("Segoe UI", 23, FontStyle.Bold), AutoSize = true, Location = new Point(28, 20) };
-        main.Controls.Add(heading);
-        var sub = new Label { Text = "RX 580 için sade, kontrollü ve FPS öncelikli başlatma", ForeColor = Muted, AutoSize = true, Location = new Point(31, 62) };
-        main.Controls.Add(sub);
+        var flow = new FlowLayoutPanel {
+            Dock = DockStyle.Fill, AutoScroll = true, FlowDirection = FlowDirection.TopDown,
+            WrapContents = false, BackColor = Bg, Padding = new Padding(0, 0, 8, 12), Margin = Padding.Empty
+        };
+        main.Controls.Add(flow);
 
-        var statusCard = Card(28, 100, 790, 104);
-        main.Controls.Add(statusCard);
-        AddStatus(statusCard, "GTA VI", gameState, 16, 18);
-        AddStatus(statusCard, "VICTORY MOTORU", exeState, 166, 18);
-        AddStatus(statusCard, "AGILITY SDK", sdkState, 326, 18);
-        AddStatus(statusCard, "İŞLEMCİ", cpuState, 486, 18);
-        AddStatus(statusCard, "RAM", ramState, 646, 18);
+        var header = new Panel { Height = 82, BackColor = Bg, Margin = new Padding(0, 0, 0, 8) };
+        header.Controls.Add(new Label { Text = "Oyun kontrol merkezi", Font = new Font("Segoe UI", 24, FontStyle.Bold), ForeColor = Color.White, AutoSize = true, Location = new Point(0, 0) });
+        header.Controls.Add(new Label { Text = "RX 580 için sade, kontrollü ve FPS öncelikli başlatma", ForeColor = Muted, AutoSize = true, Location = new Point(3, 48) });
+        flow.Controls.Add(header);
 
-        var gameCard = Card(28, 220, 790, 112);
-        main.Controls.Add(gameCard);
-        AddSectionTitle(gameCard, "1  |  GRAND THEFT AUTO VI  •  OLD WOLF", 16, 12);
-        gamePath.SetBounds(18, 48, 590, 32);
-        StyleTextBox(gamePath);
-        gameCard.Controls.Add(gamePath);
-        var browseGame = MakeButton("OYUN KLASÖRÜ", 620, 46, 145, 36, false);
+        var statusCard = new Panel { Height = 104, BackColor = Panel, Padding = new Padding(12), Margin = new Padding(0, 0, 0, 10) };
+        var statusGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, BackColor = Panel };
+        for (int i = 0; i < 5; i++) statusGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        statusCard.Controls.Add(statusGrid);
+        AddStatusTile(statusGrid, "GTA VI", gameState, 0);
+        AddStatusTile(statusGrid, "VICTORY MOTORU", exeState, 1);
+        AddStatusTile(statusGrid, "AGILITY SDK", sdkState, 2);
+        AddStatusTile(statusGrid, "İŞLEMCİ", cpuState, 3);
+        AddStatusTile(statusGrid, "RAM", ramState, 4);
+        flow.Controls.Add(statusCard);
+
+        var gameCard = new Panel { Height = 148, BackColor = Panel, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 10) };
+        var gameLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3, BackColor = Panel };
+        gameLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        gameLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148));
+        gameLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        gameLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        gameLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        gameLayout.Controls.Add(SectionLabel("1  |  GRAND THEFT AUTO VI  •  OLD WOLF"), 0, 0);
+        gameLayout.SetColumnSpan(gameLayout.GetControlFromPosition(0, 0)!, 2);
+        StyleTextBox(gamePath); gamePath.Dock = DockStyle.Fill; gamePath.Margin = new Padding(0, 3, 10, 3);
+        var browseGame = MakeButton("OYUN KLASÖRÜ", 0, 0, 140, 36, false); browseGame.Dock = DockStyle.Fill; browseGame.Margin = new Padding(0, 3, 0, 3);
         browseGame.Click += (_, _) => BrowseGame();
-        gameCard.Controls.Add(browseGame);
-        exePath.SetBounds(18, 82, 590, 24);
-        StyleTextBox(exePath);
-        gameCard.Controls.Add(exePath);
-        var browseExe = MakeButton("EXE SEÇ", 620, 78, 145, 30, false);
+        StyleTextBox(exePath); exePath.Dock = DockStyle.Fill; exePath.Margin = new Padding(0, 3, 10, 3);
+        var browseExe = MakeButton("EXE SEÇ", 0, 0, 140, 36, false); browseExe.Dock = DockStyle.Fill; browseExe.Margin = new Padding(0, 3, 0, 3);
         browseExe.Click += (_, _) => BrowseExe();
-        gameCard.Controls.Add(browseExe);
+        gameLayout.Controls.Add(gamePath, 0, 1); gameLayout.Controls.Add(browseGame, 1, 1);
+        gameLayout.Controls.Add(exePath, 0, 2); gameLayout.Controls.Add(browseExe, 1, 2);
+        gameCard.Controls.Add(gameLayout);
+        flow.Controls.Add(gameCard);
 
-        var settingsCard = Card(28, 348, 790, 190);
-        main.Controls.Add(settingsCard);
-        AddSectionTitle(settingsCard, "2  |  GÖRÜNTÜ VE PERFORMANS", 16, 12);
-        var resLabel = new Label { Text = "Çözünürlük profili", ForeColor = Muted, AutoSize = true, Location = new Point(18, 51) };
-        settingsCard.Controls.Add(resLabel);
+        var settingsCard = new Panel { Height = 196, BackColor = Panel, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 10) };
+        var settingsLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 4, BackColor = Panel };
+        settingsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        settingsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        var settingsTitle = SectionLabel("2  |  GÖRÜNTÜ VE PERFORMANS");
+        settingsLayout.Controls.Add(settingsTitle, 0, 0); settingsLayout.SetColumnSpan(settingsTitle, 2);
+        var resolutionPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Panel, Margin = Padding.Empty };
+        resolutionPanel.Controls.Add(new Label { Text = "Çözünürlük profili", ForeColor = Muted, AutoSize = true, Margin = new Padding(0, 0, 0, 2) });
+        resolution.Items.Clear();
         resolution.Items.AddRange(new object[] { "1280x720  —  FPS öncelikli", "1920x1080  —  Görüntü kalitesi" });
-        resolution.SelectedIndex = 0;
-        resolution.SetBounds(18, 75, 300, 34);
-        resolution.BackColor = Color.FromArgb(29, 42, 59);
-        resolution.ForeColor = Color.White;
-        settingsCard.Controls.Add(resolution);
-        sound.SetBounds(355, 54, 350, 24);
-        shadows.SetBounds(355, 84, 350, 24);
-        quality.SetBounds(18, 124, 400, 24);
-        indexed.SetBounds(355, 124, 390, 24);
-        foreach (var c in new[] { sound, shadows, quality, indexed }) { c.ForeColor = Color.Gainsboro; settingsCard.Controls.Add(c); }
-        var note = new Label { Text = "Indexed Mesh deneysel bir A/B seçeneğidir; varsayılan olarak kapalıdır.", ForeColor = Color.FromArgb(224, 179, 100), AutoSize = true, Location = new Point(18, 158), Font = new Font("Segoe UI", 8.5f) };
-        settingsCard.Controls.Add(note);
+        resolution.SelectedIndex = 0; resolution.Width = 300; resolution.DropDownStyle = ComboBoxStyle.DropDownList;
+        resolution.BackColor = Color.FromArgb(29, 42, 59); resolution.ForeColor = Color.White;
+        resolutionPanel.Controls.Add(resolution);
+        settingsLayout.Controls.Add(resolutionPanel, 0, 1);
+        var optionPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Panel, Margin = Padding.Empty };
+        foreach (var option in new[] { sound, shadows }) { option.ForeColor = Color.Gainsboro; option.AutoSize = true; option.Margin = new Padding(0, 1, 0, 3); optionPanel.Controls.Add(option); }
+        settingsLayout.Controls.Add(optionPanel, 1, 1);
+        var qualityPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Panel, Margin = Padding.Empty };
+        quality.ForeColor = Color.Gainsboro; quality.AutoSize = true; qualityPanel.Controls.Add(quality);
+        settingsLayout.Controls.Add(qualityPanel, 0, 2);
+        var indexedPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Panel, Margin = Padding.Empty };
+        indexed.ForeColor = Color.Gainsboro; indexed.AutoSize = true; indexedPanel.Controls.Add(indexed);
+        settingsLayout.Controls.Add(indexedPanel, 1, 2);
+        var note = new Label { Text = "Indexed Mesh deneysel bir A/B seçeneğidir; varsayılan olarak kapalıdır.", ForeColor = Color.FromArgb(224, 179, 100), AutoSize = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.5f) };
+        settingsLayout.Controls.Add(note, 0, 3); settingsLayout.SetColumnSpan(note, 2);
+        settingsCard.Controls.Add(settingsLayout);
+        flow.Controls.Add(settingsCard);
 
-        var actionCard = Card(28, 554, 790, 100);
-        main.Controls.Add(actionCard);
-        dryRun.SetBounds(18, 16, 310, 25);
-        dryRun.ForeColor = Color.Gainsboro;
-        actionCard.Controls.Add(dryRun);
-        status.Location = new Point(175, 57);
-        actionCard.Controls.Add(status);
-        dryCheck.SetBounds(18, 48, 140, 38);
-        StyleButton(dryCheck, false);
+        var actionCard = new Panel { Height = 106, BackColor = Panel, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 10) };
+        var actionLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2, BackColor = Panel };
+        actionLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        actionLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
+        actionLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
+        actionLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        actionLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        dryRun.ForeColor = Color.Gainsboro; dryRun.AutoSize = true; dryRun.Dock = DockStyle.Fill;
+        actionLayout.Controls.Add(dryRun, 0, 0); actionLayout.SetColumnSpan(dryRun, 3);
+        StyleButton(dryCheck, false); dryCheck.Dock = DockStyle.Fill; dryCheck.Margin = new Padding(0, 4, 8, 0);
         dryCheck.Click += async (_, _) => await StartLauncher(true);
-        actionCard.Controls.Add(dryCheck);
-        launch.SetBounds(575, 25, 190, 48);
-        StyleButton(launch, true);
+        status.ForeColor = Color.FromArgb(94, 220, 170); status.Dock = DockStyle.Fill; status.TextAlign = ContentAlignment.MiddleLeft;
+        StyleButton(launch, true); launch.Dock = DockStyle.Fill; launch.Margin = new Padding(8, 4, 0, 0);
         launch.Click += async (_, _) => await StartLauncher(false);
-        actionCard.Controls.Add(launch);
+        actionLayout.Controls.Add(dryCheck, 0, 1); actionLayout.Controls.Add(status, 1, 1); actionLayout.Controls.Add(launch, 2, 1);
+        actionCard.Controls.Add(actionLayout);
+        flow.Controls.Add(actionCard);
 
-        var logTitle = new Label { Text = "İŞLEM GÜNLÜĞÜ", ForeColor = Muted, Font = new Font("Segoe UI", 9, FontStyle.Bold), AutoSize = true, Location = new Point(30, 670) };
-        main.Controls.Add(logTitle);
-        var logPanel = new Panel { BackColor = Panel, Location = new Point(28, 694), Size = new Size(790, 112), Padding = new Padding(10) };
-        logPanel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        logPanel.Controls.Add(log);
-        main.Controls.Add(logPanel);
+        var logTitle = new Label { Text = "İŞLEM GÜNLÜĞÜ", ForeColor = Muted, Font = new Font("Segoe UI", 9, FontStyle.Bold), AutoSize = true, Height = 26, Margin = new Padding(0, 2, 0, 2) };
+        flow.Controls.Add(logTitle);
+        var logPanel = new Panel { Height = 150, BackColor = Panel, Padding = new Padding(10), Margin = new Padding(0, 0, 0, 10) };
+        log.Dock = DockStyle.Fill; logPanel.Controls.Add(log); flow.Controls.Add(logPanel);
 
-        var footer = new Label { Text = "Canlı RAM/CPU izleme açık • GPU sıcaklığı, VRAM ve gerçek FPS henüz donanım telemetrisine bağlanmadı.\nBu uygulama mevcut victory.exe için kontrol arayüzüdür.", ForeColor = Color.FromArgb(91, 111, 132), AutoSize = true, Location = new Point(30, 820) };
-        main.Controls.Add(footer);
-        main.Resize += (_, _) => { logPanel.Width = Math.Max(500, main.ClientSize.Width - 56); };
+        var footer = new Label {
+            Text = "Canlı RAM/CPU izleme açık • GPU sıcaklığı, VRAM ve gerçek FPS henüz donanım telemetrisine bağlanmadı.\nBu uygulama mevcut victory.exe için kontrol arayüzüdür.",
+            ForeColor = Color.FromArgb(120, 140, 160), AutoSize = false, Height = 52, Margin = new Padding(0, 2, 0, 8)
+        };
+        flow.Controls.Add(footer);
+
+        void ResizeItems()
+        {
+            int width = Math.Max(620, flow.ClientSize.Width - flow.Padding.Horizontal - 28);
+            foreach (Control item in flow.Controls) item.Width = width;
+        }
+        flow.SizeChanged += (_, _) => ResizeItems();
+        ResizeItems();
+    }
+
+    private Label SectionLabel(string text) => new() {
+        Text = text, ForeColor = Accent, Font = new Font("Segoe UI", 9, FontStyle.Bold),
+        AutoSize = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft
+    };
+
+    private void AddStatusTile(TableLayoutPanel parent, string title, Label value, int column)
+    {
+        var tile = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Panel, Padding = new Padding(4, 4, 8, 4), Margin = new Padding(0) };
+        tile.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
+        tile.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        tile.Controls.Add(new Label { Text = title, ForeColor = Muted, Font = new Font("Segoe UI", 8, FontStyle.Bold), Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
+        value.Text = "Kontrol ediliyor"; value.ForeColor = Color.White;
+        value.Font = new Font("Segoe UI", 9, FontStyle.Bold); value.Dock = DockStyle.Fill;
+        value.AutoSize = false; value.AutoEllipsis = true;
+        tile.Controls.Add(value, 0, 1);
+        parent.Controls.Add(tile, column, 0);
     }
 
     private Panel Card(int x, int y, int w, int h) => new() { Location = new Point(x, y), Size = new Size(w, h), BackColor = Panel, BorderStyle = BorderStyle.FixedSingle, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
