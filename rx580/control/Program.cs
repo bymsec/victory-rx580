@@ -56,7 +56,7 @@ internal sealed class MainForm : Form
         BuildUi();
         exePath.Text = File.Exists(defaultExe) ? defaultExe : "";
         RefreshStatus();
-        AppendLog("Victory Control hazır. Bu panel mevcut RX 580 başlatıcısını kullanır.");
+        AppendLog("Victory Control hazır. Hedef oyun: Grand Theft Auto VI (Old Wolf / game_scarlett_master.exe).");
         AppendLog("İlk denemede güvenli kontrol seçeneği açık gelir.");
     }
 
@@ -98,7 +98,7 @@ internal sealed class MainForm : Form
 
         var gameCard = Card(28, 220, 790, 112);
         main.Controls.Add(gameCard);
-        AddSectionTitle(gameCard, "1  |  OYUN VE PROGRAM DOSYALARI", 16, 12);
+        AddSectionTitle(gameCard, "1  |  GRAND THEFT AUTO VI  •  OLD WOLF", 16, 12);
         gamePath.SetBounds(18, 48, 590, 32);
         StyleTextBox(gamePath);
         gameCard.Controls.Add(gamePath);
@@ -195,7 +195,7 @@ internal sealed class MainForm : Form
     }
     private void BrowseGame()
     {
-        using var d = new FolderBrowserDialog { Description = "game_scarlett_master.exe dosyasının bulunduğu oyun klasörünü seç" };
+        using var d = new FolderBrowserDialog { Description = "GTA VI / Old Wolf sürümünde game_scarlett_master.exe dosyasının bulunduğu klasörü seç" };
         if (d.ShowDialog(this) == DialogResult.OK) { gamePath.Text = d.SelectedPath; RefreshStatus(); }
     }
     private void BrowseExe()
@@ -208,7 +208,7 @@ internal sealed class MainForm : Form
         var gameOk = File.Exists(Path.Combine(gamePath.Text, "game_scarlett_master.exe"));
         var exeOk = File.Exists(exePath.Text);
         var sdk = Path.Combine(Path.GetDirectoryName(exePath.Text) ?? "", "D3D12", "D3D12Core.dll");
-        gameState.Text = gameOk ? "OYUN BULUNDU" : "KLASÖR SEÇİLMEDİ";
+        gameState.Text = gameOk ? "GTA VI BULUNDU" : "GTA VI KLASÖRÜ SEÇİLMEDİ";
         gameState.ForeColor = gameOk ? Accent : Color.FromArgb(231, 174, 91);
         exeState.Text = exeOk ? "HAZIR" : "EXE BULUNAMADI";
         exeState.ForeColor = exeOk ? Accent : Color.FromArgb(231, 174, 91);
@@ -224,7 +224,7 @@ internal sealed class MainForm : Form
         RefreshStatus();
         if (!File.Exists(exePath.Text) || !File.Exists(launcher) || !File.Exists(Path.Combine(gamePath.Text, "game_scarlett_master.exe")))
         {
-            MessageBox.Show(this, "Oyun klasörü, victory.exe veya başlatıcı bulunamadı.", "Eksik dosya", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "GTA VI oyun klasörü (game_scarlett_master.exe), victory.exe veya başlatıcı bulunamadı.", "Eksik dosya", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
         var dry = forceDryRun || dryRun.Checked;
