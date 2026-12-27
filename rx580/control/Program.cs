@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
+using System.Runtime.InteropServices;
 
 namespace VictoryControl;
 
@@ -59,6 +60,8 @@ internal sealed class MainForm : Form
         AppendLog("İlk denemede güvenli kontrol seçeneği açık gelir.");
     }
 
+    private static double TotalRamGb() => NativeMemory.TotalRamGb();
+
     private void BuildUi()
     {
         var shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Bg };
@@ -91,7 +94,7 @@ internal sealed class MainForm : Form
         AddStatus(statusCard, "OYUN", gameState, 18, 18);
         AddStatus(statusCard, "VICTORY.EXE", exeState, 275, 18);
         AddStatus(statusCard, "AGILITY SDK", sdkState, 530, 18);
-        var ram = new Label { Text = $"Fiziksel RAM: {Math.Round(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 1024d / 1024 / 1024, 1)} GB kullanılabilir sistem belleği (yaklaşık)", ForeColor = Muted, AutoSize = true, Location = new Point(18, 72) };
+        var ram = new Label { Text = $"Fiziksel RAM: {TotalRamGb():0.0} GB", ForeColor = Muted, AutoSize = true, Location = new Point(18, 72) };
         statusCard.Controls.Add(ram);
 
         var gameCard = Card(28, 220, 790, 112);
@@ -210,7 +213,7 @@ internal sealed class MainForm : Form
         exeState.ForeColor = exeOk ? Accent : Color.FromArgb(231, 174, 91);
         sdkState.Text = File.Exists(sdk) ? "HAZIR" : "D3D12Core.dll EKSİK";
         sdkState.ForeColor = File.Exists(sdk) ? Accent : Color.FromArgb(231, 174, 91);
-        ramState.Text = $"RAM: {Math.Round(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 1024d / 1024 / 1024, 1)} GB";
+        ramState.Text = $"RAM: {TotalRamGb():0.0} GB";
         status.Text = gameOk && exeOk && File.Exists(launcher) ? "Başlatıcı hazır" : "Önce gerekli klasör ve dosyaları seç";
         launch.Enabled = exeOk && gameOk && File.Exists(launcher);
     }
@@ -256,8 +259,8 @@ internal sealed class MainForm : Form
         try
         {
             using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            process.OutputDataReceived += (_, e) => { if (e.Data != null) BeginInvoke(() => AppendLog(e.Data)); };
-            process.ErrorDataReceived += (_, e) => { if (e.Data != null) BeginInvoke(() => AppendLog("UYARI: " + e.Data)); };
+            process.OutputDataReceived += (_, e) => { if (e.Data != null) BeginInvoke(new Action(() => AppendLog(e.Data))); };
+            process.ErrorDataReceived += (_, e) => { if (e.Data != null) BeginInvoke(new Action(() => AppendLog("UYARI: " + e.Data))); };
             process.Start();
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
@@ -283,5 +286,31 @@ internal sealed class MainForm : Form
         log.AppendText($"[{DateTime.Now:HH:mm:ss}] {text}{Environment.NewLine}");
         log.SelectionStart = log.TextLength;
         log.ScrollToCaret();
+    }
+}
+
+internal static class NativeMemory
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private class MEMORYSTATUSEX
+    {
+        public uint dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+
+    public static double TotalRamGb()
+    {
+        var data = new MEMORYSTATUSEX();
+        return GlobalMemoryStatusEx(data) ? data.ullTotalPhys / 1024d / 1024 / 1024 : 0;
     }
 }
