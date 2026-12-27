@@ -101,3 +101,5 @@ jobs:
           path: package/Victory-RX580
           if-no-files-found: error
           retention-days: 14
+
+# Rebuild trigger after Victory Control compile fixes.
