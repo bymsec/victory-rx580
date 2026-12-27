@@ -45,7 +45,7 @@ internal sealed class MainForm : Form
     public MainForm()
     {
         Text = "VICTORY CONTROL  |  RX 580 EDITION";
-        MinimumSize = new Size(900, 650);
+        MinimumSize = new Size(1080, 650);
         Size = new Size(1120, 760);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Bg;
@@ -92,10 +92,9 @@ internal sealed class MainForm : Form
         var statusCard = Card(28, 100, 790, 104);
         main.Controls.Add(statusCard);
         AddStatus(statusCard, "OYUN", gameState, 18, 18);
-        AddStatus(statusCard, "VICTORY.EXE", exeState, 275, 18);
-        AddStatus(statusCard, "AGILITY SDK", sdkState, 530, 18);
-        var ram = new Label { Text = $"Fiziksel RAM: {TotalRamGb():0.0} GB", ForeColor = Muted, AutoSize = true, Location = new Point(18, 72) };
-        statusCard.Controls.Add(ram);
+        AddStatus(statusCard, "VICTORY.EXE", exeState, 210, 18);
+        AddStatus(statusCard, "AGILITY SDK", sdkState, 410, 18);
+        AddStatus(statusCard, "FİZİKSEL RAM", ramState, 610, 18);
 
         var gameCard = Card(28, 220, 790, 112);
         main.Controls.Add(gameCard);
@@ -215,7 +214,8 @@ internal sealed class MainForm : Form
         exeState.ForeColor = exeOk ? Accent : Color.FromArgb(231, 174, 91);
         sdkState.Text = File.Exists(sdk) ? "HAZIR" : "D3D12Core.dll EKSİK";
         sdkState.ForeColor = File.Exists(sdk) ? Accent : Color.FromArgb(231, 174, 91);
-        ramState.Text = $"RAM: {TotalRamGb():0.0} GB";
+        ramState.Text = $"{TotalRamGb():0.0} GB";
+        ramState.ForeColor = Accent;
         status.Text = gameOk && exeOk && File.Exists(launcher) ? "Başlatıcı hazır" : "Önce gerekli klasör ve dosyaları seç";
         launch.Enabled = exeOk && gameOk && File.Exists(launcher);
     }
