@@ -223,7 +223,16 @@ internal sealed class MainForm : Form
         status.Text = gameOk && exeOk && File.Exists(launcher) ? "Başlatıcı hazır" : "Önce gerekli klasör ve dosyaları seç";
         launch.Enabled = exeOk && gameOk && File.Exists(launcher);
     }
-    private void RefreshTelemetry()\n    {\n        var memory = NativeMemory.Read();\n        ramState.Text = $"{memory.AvailableGb:0.0}/{memory.TotalGb:0.0} GB boş/toplam";\n        ramState.ForeColor = memory.AvailableGb < 2.5 ? Color.FromArgb(231, 174, 91) : Accent;\n        cpuState.Text = NativeMemory.CpuName();\n        cpuState.ForeColor = Color.White;\n    }\n\n    private async Task StartLauncher(bool forceDryRun)
+    private void RefreshTelemetry()
+    {
+        var memory = NativeMemory.Read();
+        ramState.Text = $"{memory.AvailableGb:0.0}/{memory.TotalGb:0.0} GB boş/toplam";
+        ramState.ForeColor = memory.AvailableGb < 2.5 ? Color.FromArgb(231, 174, 91) : Accent;
+        cpuState.Text = NativeMemory.CpuName();
+        cpuState.ForeColor = Color.White;
+    }
+
+private async Task StartLauncher(bool forceDryRun)
     {
         RefreshStatus();
         if (!File.Exists(exePath.Text) || !File.Exists(launcher) || !File.Exists(Path.Combine(gamePath.Text, "game_scarlett_master.exe")))
@@ -314,9 +323,23 @@ internal static class NativeMemory
     [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
 
-    public static double TotalRamGb()
+    public sealed record MemorySnapshot(double TotalGb, double AvailableGb, uint LoadPercent);
+
+    public static MemorySnapshot Read()
     {
         var data = new MEMORYSTATUSEX();
-        return GlobalMemoryStatusEx(data) ? data.ullTotalPhys / 1024d / 1024 / 1024 : 0;
+        if (!GlobalMemoryStatusEx(data)) return new MemorySnapshot(0, 0, 0);
+        const double gb = 1024d * 1024 * 1024;
+        return new MemorySnapshot(data.ullTotalPhys / gb, data.ullAvailPhys / gb, data.dwMemoryLoad);
+    }
+
+    public static string CpuName()
+    {
+        try
+        {
+            return Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", null)?.ToString()?.Trim()
+                ?? $"{Environment.ProcessorCount} thread";
+        }
+        catch { return $"{Environment.ProcessorCount} thread"; }
     }
 }
