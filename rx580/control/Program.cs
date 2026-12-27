@@ -35,14 +35,14 @@ internal sealed class MainForm : Form
     private readonly Label status = new() { AutoSize = true, ForeColor = Color.FromArgb(94, 220, 170) };
     private readonly Button launch = new() { Text = "OYUNU BAŞLAT", Width = 190, Height = 48 };
     private readonly Button dryCheck = new() { Text = "KONTROL ET", Width = 140, Height = 42 };
-    private readonly RichTextBox log = new() { ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Color.FromArgb(12, 18, 29), ForeColor = Color.FromArgb(190, 205, 220), Dock = DockStyle.Fill, Font = new Font("Consolas", 9.5f) };
+    private readonly RichTextBox log = new() { ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Color.FromArgb(18, 20, 27), ForeColor = Color.FromArgb(190, 195, 205), Dock = DockStyle.Fill, Font = new Font("Consolas", 9.5f) };
     private readonly string launcher;
     private readonly string defaultExe;
 
-    private static readonly Color Bg = Color.FromArgb(10, 15, 25);
-    private static readonly Color Panel = Color.FromArgb(19, 28, 42);
-    private static readonly Color Accent = Color.FromArgb(28, 205, 157);
-    private static readonly Color Muted = Color.FromArgb(139, 157, 178);
+    private static readonly Color Bg = Color.FromArgb(12, 13, 17);
+    private static readonly Color Panel = Color.FromArgb(27, 30, 39);
+    private static readonly Color Accent = Color.FromArgb(255, 150, 66);
+    private static readonly Color Muted = Color.FromArgb(132, 140, 154);
 
     public MainForm()
     {
@@ -73,7 +73,7 @@ internal sealed class MainForm : Form
         shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         Controls.Add(shell);
 
-        var side = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(14, 22, 35), Padding = new Padding(20) };
+        var side = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(22, 24, 31), Padding = new Padding(20) };
         shell.Controls.Add(side, 0, 0);
         var sideLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, BackColor = side.BackColor };
         sideLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
@@ -148,7 +148,7 @@ internal sealed class MainForm : Form
         resolution.Items.Clear();
         resolution.Items.AddRange(new object[] { "1280x720  —  FPS öncelikli", "1920x1080  —  Görüntü kalitesi" });
         resolution.SelectedIndex = 0; resolution.Width = 300; resolution.DropDownStyle = ComboBoxStyle.DropDownList;
-        resolution.BackColor = Color.FromArgb(29, 42, 59); resolution.ForeColor = Color.White;
+        resolution.BackColor = Color.FromArgb(42, 45, 55); resolution.ForeColor = Color.White;
         resolutionPanel.Controls.Add(resolution);
         settingsLayout.Controls.Add(resolutionPanel, 0, 1);
         var optionPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Panel, Margin = Padding.Empty };
@@ -189,7 +189,7 @@ internal sealed class MainForm : Form
         log.Dock = DockStyle.Fill; logPanel.Controls.Add(log); flow.Controls.Add(logPanel);
 
         var footer = new Label {
-            Text = "Canlı RAM/CPU izleme açık • GPU sıcaklığı, VRAM ve gerçek FPS henüz donanım telemetrisine bağlanmadı.\nBu uygulama mevcut victory.exe için kontrol arayüzüdür.",
+            Text = "Canlı RAM/CPU izleme açık • GPU sıcaklığı, VRAM ve gerçek FPS henüz bağlı değil.\nHedef dosyanın bulunması, GTA VI uyumluluğunun doğrulandığı anlamına gelmez.",
             ForeColor = Color.FromArgb(120, 140, 160), AutoSize = false, Height = 52, Margin = new Padding(0, 2, 0, 8)
         };
         flow.Controls.Add(footer);
@@ -235,7 +235,7 @@ internal sealed class MainForm : Form
     }
     private Button MakeButton(string text, int x, int y, int w, int h, bool primary)
     {
-        var b = new Button { Text = text, Location = new Point(x, y), Size = new Size(w, h), FlatStyle = FlatStyle.Flat, BackColor = primary ? Accent : Color.FromArgb(35, 51, 69), ForeColor = primary ? Color.FromArgb(7, 22, 25) : Color.White, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), Cursor = Cursors.Hand };
+        var b = new Button { Text = text, Location = new Point(x, y), Size = new Size(w, h), FlatStyle = FlatStyle.Flat, BackColor = primary ? Accent : Color.FromArgb(42, 45, 55), ForeColor = primary ? Color.FromArgb(7, 22, 25) : Color.White, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), Cursor = Cursors.Hand };
         b.FlatAppearance.BorderSize = 0;
         return b;
     }
@@ -250,7 +250,7 @@ internal sealed class MainForm : Form
     }
     private void StyleTextBox(TextBox t)
     {
-        t.BackColor = Color.FromArgb(12, 18, 29);
+        t.BackColor = Color.FromArgb(18, 20, 27);
         t.ForeColor = Color.White;
         t.BorderStyle = BorderStyle.FixedSingle;
         t.Font = new Font("Segoe UI", 9);
