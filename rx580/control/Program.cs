@@ -8,9 +8,23 @@ namespace VictoryControl;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        if (args.Length == 2 && args[0] == "--render-preview")
+        {
+            using var form = new MainForm();
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new Point(0, 0);
+            form.Size = new Size(1280, 860);
+            form.Show();
+            Application.DoEvents();
+            using var bitmap = new Bitmap(form.Width, form.Height);
+            form.DrawToBitmap(bitmap, new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+            bitmap.Save(args[1], System.Drawing.Imaging.ImageFormat.Png);
+            form.Close();
+            return;
+        }
         Application.Run(new MainForm());
     }
 }
