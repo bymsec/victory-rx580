@@ -1,0 +1,83 @@
+name: Windows Türkçe paket
+
+on:
+  push:
+    branches: ["rx580-indexed-mesh-test"]
+  workflow_dispatch:
+
+concurrency:
+  group: windows-package-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 Türkçe derleme ve paket
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release executable
+        run: cargo build --release --locked -p victory
+
+      - name: Install .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Publish mod menu
+        run: dotnet publish rx580/modmenu/modmenu.csproj -c Release -r win-x64 --self-contained true -o dist/rx580/modmenu/bin/Release/net8.0-windows
+
+      - name: Publish Victory Control desktop app
+        run: dotnet publish rx580/control/VictoryControl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist/control
+
+      - name: Assemble portable folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/target/release/D3D12 | Out-Null
+          Copy-Item target/release/victory.exe dist/target/release/victory.exe
+          Copy-Item rx580/run_rx580.ps1 dist/rx580/run_rx580.ps1
+          Copy-Item rx580/NOTES.md dist/rx580/NOTES.md
+          Copy-Item README_TR.md dist/README_TR.md
+          Copy-Item Baslat-RX580.bat dist/Baslat-RX580.bat
+          Copy-Item LICENSE dist/LICENSE
+          Copy-Item dist/control/* dist/ -Recurse -Force
+          Remove-Item dist/control -Recurse -Force
+          Copy-Item rx580/skip dist/rx580/skip -Recurse
+          @'
+          TÜRKÇE KURULUM
+
+          1. ZIP dosyasını tamamen bir klasöre çıkar.
+          2. Kendi oyun klasörünü kullan; oyun dosyaları pakete dahil değildir.
+          3. Resmi Microsoft DirectX Agility SDK'dan edindiğin D3D12Core.dll dosyasını target\release\D3D12 klasörüne koy.
+          4. Baslat-RX580.bat dosyasına çift tıkla; Victory Control Türkçe arayüzü açılır.
+          5. Oyun klasörünü seç, 720p FPS profilini kullan ve ilk önce güvenli kontrolü çalıştır.
+          6. Gerçek başlatma için D3D12Core.dll dosyasını ekle ve arayüzdeki uyarıyı onayla.
+          7. Deneysel Indexed Mesh seçeneği varsayılan kapalıdır; A/B testi dışında açma. FPS artışı garanti değildir.
+
+          UYARI: RX 580 deneyseldir. Sürücü sıfırlanması ve sistem kararsızlığı yaşanabilir.
+          16 GB RAM'de oyun belleği 13 GB'ı veya boş RAM 2,5 GB altını geçerse koruma oyunu kapatır.
+          Önce çalışmalarını kaydet ve README_TR.md dosyasını oku.
+          '@ | Set-Content dist/KURULUM.txt -Encoding UTF8
+          Compress-Archive -Path dist/* -DestinationPath victory-rx580-windows-x64-Turkce.zip -Force
+
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: victory-rx580-windows-x64-Turkce
+          path: victory-rx580-windows-x64-Turkce.zip
+          if-no-files-found: error
+          retention-days: 14
