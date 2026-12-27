@@ -83,6 +83,17 @@ jobs:
           }
           Get-ChildItem $root -Recurse -File | Measure-Object | Format-List
 
+      - name: Smoke test Victory Control startup
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "package/Victory-RX580/VictoryControl.exe"
+          $p = Start-Process -FilePath $exe.Path -PassThru
+          Start-Sleep -Seconds 5
+          $p.Refresh()
+          if ($p.HasExited) { throw "VictoryControl exited during startup smoke test (exit code $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "VictoryControl.exe stayed alive for 5 seconds."
+
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
