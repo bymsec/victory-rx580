@@ -21,7 +21,7 @@ internal sealed class MainForm : Form
     private readonly TextBox gamePath = new() { ReadOnly = true };
     private readonly TextBox exePath = new() { ReadOnly = true };
     private readonly ComboBox resolution = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly CheckBox dryRun = new() { Text = "Sadece kontrol et (oyunu başlatma)", Checked = false, AutoSize = true };
+    private readonly CheckBox dryRun = new() { Text = "Sadece kontrol et (oyunu başlatma)", Checked = true, AutoSize = true };
     private readonly CheckBox sound = new() { Text = "Oyun sesini açık tut", AutoSize = true };
     private readonly CheckBox shadows = new() { Text = "Güneş gölgelerini koru", AutoSize = true };
     private readonly CheckBox quality = new() { Text = "Görsel kaliteyi koru (FPS düşebilir)", AutoSize = true };
@@ -61,7 +61,7 @@ internal sealed class MainForm : Form
         telemetryTimer.Tick += (_, _) => RefreshTelemetry();
         telemetryTimer.Start();
         AppendLog("Victory Control hazır. Hedef oyun: Grand Theft Auto VI (Old Wolf / game_scarlett_master.exe).");
-        AppendLog("İlk denemede güvenli kontrol seçeneği açık gelir.");
+        AppendLog("Güvenli mod varsayılan olarak açık. Gerçek başlatma için bu kutuyu bilerek kaldır.");
     }
 
     private static double TotalRamGb() => NativeMemory.TotalRamGb();
