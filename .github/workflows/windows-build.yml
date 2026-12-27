@@ -41,6 +41,9 @@ jobs:
       - name: Publish mod menu
         run: dotnet publish rx580/modmenu/modmenu.csproj -c Release -r win-x64 --self-contained true -o dist/rx580/modmenu/bin/Release/net8.0-windows
 
+      - name: Publish Victory Control desktop app
+        run: dotnet publish rx580/control/VictoryControl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist/control
+
       - name: Assemble portable folder
         shell: pwsh
         run: |
@@ -51,6 +54,8 @@ jobs:
           Copy-Item README_TR.md dist/README_TR.md
           Copy-Item Baslat-RX580.bat dist/Baslat-RX580.bat
           Copy-Item LICENSE dist/LICENSE
+          Copy-Item dist/control/* dist/ -Recurse -Force
+          Remove-Item dist/control -Recurse -Force
           Copy-Item rx580/skip dist/rx580/skip -Recurse
           @'
           TÜRKÇE KURULUM
@@ -58,8 +63,10 @@ jobs:
           1. ZIP dosyasını tamamen bir klasöre çıkar.
           2. Kendi oyun klasörünü kullan; oyun dosyaları pakete dahil değildir.
           3. Resmi Microsoft DirectX Agility SDK'dan edindiğin D3D12Core.dll dosyasını target\release\D3D12 klasörüne koy.
-          4. Baslat-RX580.bat dosyasına çift tıkla ve oyun klasörünün yolunu yaz.
-          5. Deneysel IndexedMesh A/B testi için PowerShell komutuna -IndexedMesh ekle. FPS artışı garanti değildir.
+          4. Baslat-RX580.bat dosyasına çift tıkla; Victory Control Türkçe arayüzü açılır.
+          5. Oyun klasörünü seç, 720p FPS profilini kullan ve ilk önce güvenli kontrolü çalıştır.
+          6. Gerçek başlatma için D3D12Core.dll dosyasını ekle ve arayüzdeki uyarıyı onayla.
+          7. Deneysel Indexed Mesh seçeneği varsayılan kapalıdır; A/B testi dışında açma. FPS artışı garanti değildir.
 
           UYARI: RX 580 deneyseldir. Sürücü sıfırlanması ve sistem kararsızlığı yaşanabilir.
           16 GB RAM'de oyun belleği 13 GB'ı veya boş RAM 2,5 GB altını geçerse koruma oyunu kapatır.
