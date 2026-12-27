@@ -64,8 +64,6 @@ internal sealed class MainForm : Form
         AppendLog("Güvenli mod varsayılan olarak açık. Gerçek başlatma için bu kutuyu bilerek kaldır.");
     }
 
-    private static double TotalRamGb() => NativeMemory.TotalRamGb();
-
     private void BuildUi()
     {
         var shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Bg };
@@ -73,7 +71,7 @@ internal sealed class MainForm : Form
         shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         Controls.Add(shell);
 
-        var side = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(14, 22, 35), Padding = new Padding(22, 24) };
+        var side = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(14, 22, 35), Padding = new Padding(22, 24, 22, 24) };
         shell.Controls.Add(side, 0, 0);
         var brand = new Label { Text = "V I C T O R Y", ForeColor = Accent, Font = new Font("Segoe UI", 17, FontStyle.Bold), AutoSize = true, Location = new Point(18, 28) };
         side.Controls.Add(brand);
