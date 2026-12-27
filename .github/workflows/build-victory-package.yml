@@ -94,6 +94,23 @@ jobs:
           Stop-Process -Id $p.Id -Force
           Write-Host "VictoryControl.exe stayed alive for 5 seconds."
 
+      - name: Render UI screenshot for visual QA
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "package/Victory-RX580/VictoryControl.exe"
+          New-Item -ItemType Directory -Force "ui-preview" | Out-Null
+          $p = Start-Process -FilePath $exe.Path -ArgumentList @("--render-preview", (Join-Path (Resolve-Path "ui-preview").Path "VictoryControl-1280x860.png")) -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "UI preview render failed with exit code $($p.ExitCode)" }
+          if (-not (Test-Path "ui-preview/VictoryControl-1280x860.png")) { throw "UI preview screenshot missing" }
+
+      - name: Upload UI preview screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: Victory-Control-UI-Preview
+          path: ui-preview/VictoryControl-1280x860.png
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
