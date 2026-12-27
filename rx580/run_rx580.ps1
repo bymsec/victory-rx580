@@ -6,6 +6,7 @@
 #   .\rx580\run_rx580.ps1 -GameDir D:\path\to\game
 #   .\rx580\run_rx580.ps1 -GameDir D:\path\to\game -Output 1280x720
 #   .\rx580\run_rx580.ps1 -GameDir D:\path\to\game -DryRun
+#   .\rx580\run_rx580.ps1 -GameDir D:\path\to\game -Sound -XmaPriority
 #
 # D3D12Core.dll (Agility SDK) has to be in a D3D12 folder next to victory.exe.
 param(
@@ -14,6 +15,7 @@ param(
     [string]$Output = '1920x1080',
     [string]$FidelityFxDir = '',
     [switch]$Sound,
+    [switch]$XmaPriority,
     [switch]$SunShadow,
     [switch]$KeepQuality,
     [int]$Fg = 0,
@@ -49,7 +51,14 @@ if ($IndexedMesh) {
     $env:VICTORY_MESH_VS = '1'
     $env:VICTORY_EMU_INDEXED = '1'
 }
-if (-not $Sound) { $env:VICTORY_AUDIO = 'off' }
+if (-not $Sound) {
+    $env:VICTORY_AUDIO = 'off'
+    if ($XmaPriority) { Write-Warning '-XmaPriority requires -Sound; audio remains disabled.' }
+} elseif ($XmaPriority) {
+    # Optional time-critical priority for the dedicated XMA decode worker.
+    # Keep opt-in: on a 4C/8T CPU this can compete with the game and OS.
+    $env:VICTORY_XMA_PRIORITY = '1'
+}
 if ($Fg -ge 2) { $env:VICTORY_IGPU_FG = "$Fg" }
 if ($FidelityFxDir) { $env:VICTORY_FIDELITYFX_DIR = $FidelityFxDir }
 
