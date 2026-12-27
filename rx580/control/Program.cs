@@ -30,6 +30,8 @@ internal sealed class MainForm : Form
     private readonly Label exeState = new() { AutoSize = true };
     private readonly Label sdkState = new() { AutoSize = true };
     private readonly Label ramState = new() { AutoSize = true };
+    private readonly Label cpuState = new() { AutoSize = true };
+    private readonly System.Windows.Forms.Timer telemetryTimer = new() { Interval = 2000 };
     private readonly Label status = new() { AutoSize = true, ForeColor = Color.FromArgb(94, 220, 170) };
     private readonly Button launch = new() { Text = "OYUNU BAŞLAT", Width = 190, Height = 48 };
     private readonly Button dryCheck = new() { Text = "KONTROL ET", Width = 140, Height = 42 };
@@ -56,6 +58,8 @@ internal sealed class MainForm : Form
         BuildUi();
         exePath.Text = File.Exists(defaultExe) ? defaultExe : "";
         RefreshStatus();
+        telemetryTimer.Tick += (_, _) => RefreshTelemetry();
+        telemetryTimer.Start();
         AppendLog("Victory Control hazır. Hedef oyun: Grand Theft Auto VI (Old Wolf / game_scarlett_master.exe).");
         AppendLog("İlk denemede güvenli kontrol seçeneği açık gelir.");
     }
@@ -91,10 +95,11 @@ internal sealed class MainForm : Form
 
         var statusCard = Card(28, 100, 790, 104);
         main.Controls.Add(statusCard);
-        AddStatus(statusCard, "OYUN", gameState, 18, 18);
-        AddStatus(statusCard, "VICTORY.EXE", exeState, 210, 18);
-        AddStatus(statusCard, "AGILITY SDK", sdkState, 410, 18);
-        AddStatus(statusCard, "FİZİKSEL RAM", ramState, 610, 18);
+        AddStatus(statusCard, "GTA VI", gameState, 16, 18);
+        AddStatus(statusCard, "VICTORY MOTORU", exeState, 166, 18);
+        AddStatus(statusCard, "AGILITY SDK", sdkState, 326, 18);
+        AddStatus(statusCard, "İŞLEMCİ", cpuState, 486, 18);
+        AddStatus(statusCard, "RAM", ramState, 646, 18);
 
         var gameCard = Card(28, 220, 790, 112);
         main.Controls.Add(gameCard);
@@ -154,7 +159,7 @@ internal sealed class MainForm : Form
         logPanel.Controls.Add(log);
         main.Controls.Add(logPanel);
 
-        var footer = new Label { Text = "Not: Bu uygulama Victory motorunun kendisi değil, mevcut victory.exe için kontrol arayüzüdür.", ForeColor = Color.FromArgb(91, 111, 132), AutoSize = true, Location = new Point(30, 820) };
+        var footer = new Label { Text = "Canlı RAM/CPU izleme açık • GPU sıcaklığı, VRAM ve gerçek FPS henüz donanım telemetrisine bağlanmadı.\nBu uygulama mevcut victory.exe için kontrol arayüzüdür.", ForeColor = Color.FromArgb(91, 111, 132), AutoSize = true, Location = new Point(30, 820) };
         main.Controls.Add(footer);
         main.Resize += (_, _) => { logPanel.Width = Math.Max(500, main.ClientSize.Width - 56); };
     }
@@ -214,12 +219,11 @@ internal sealed class MainForm : Form
         exeState.ForeColor = exeOk ? Accent : Color.FromArgb(231, 174, 91);
         sdkState.Text = File.Exists(sdk) ? "HAZIR" : "D3D12Core.dll EKSİK";
         sdkState.ForeColor = File.Exists(sdk) ? Accent : Color.FromArgb(231, 174, 91);
-        ramState.Text = $"{TotalRamGb():0.0} GB";
-        ramState.ForeColor = Accent;
+        RefreshTelemetry();
         status.Text = gameOk && exeOk && File.Exists(launcher) ? "Başlatıcı hazır" : "Önce gerekli klasör ve dosyaları seç";
         launch.Enabled = exeOk && gameOk && File.Exists(launcher);
     }
-    private async Task StartLauncher(bool forceDryRun)
+    private void RefreshTelemetry()\n    {\n        var memory = NativeMemory.Read();\n        ramState.Text = $"{memory.AvailableGb:0.0}/{memory.TotalGb:0.0} GB boş/toplam";\n        ramState.ForeColor = memory.AvailableGb < 2.5 ? Color.FromArgb(231, 174, 91) : Accent;\n        cpuState.Text = NativeMemory.CpuName();\n        cpuState.ForeColor = Color.White;\n    }\n\n    private async Task StartLauncher(bool forceDryRun)
     {
         RefreshStatus();
         if (!File.Exists(exePath.Text) || !File.Exists(launcher) || !File.Exists(Path.Combine(gamePath.Text, "game_scarlett_master.exe")))
