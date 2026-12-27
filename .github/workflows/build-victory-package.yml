@@ -1,0 +1,92 @@
+name: Build Victory RX580 package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [rx580-indexed-mesh-test]
+    paths:
+      - "rx580/control/**"
+      - "rx580/modmenu/**"
+      - "rx580/run_rx580.ps1"
+      - "rx580/skip/**"
+      - "crates/**"
+      - "apps/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build-victory-package.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Victory runtime
+        run: cargo build --release --locked -p victory
+
+      - name: Publish Victory Control (self-contained)
+        run: dotnet publish rx580/control/VictoryControl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o package/Victory-RX580
+
+      - name: Publish in-game mod menu
+        run: dotnet publish rx580/modmenu/modmenu.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o package/Victory-RX580/rx580/modmenu/bin/Release/net8.0-windows
+
+      - name: Assemble portable folder
+        shell: pwsh
+        run: |
+          $root = "package/Victory-RX580"
+          New-Item -ItemType Directory -Force "$root/rx580/skip", "$root/target/release" | Out-Null
+          Copy-Item "rx580/run_rx580.ps1" "$root/rx580/run_rx580.ps1"
+          Copy-Item "rx580/skip/*" "$root/rx580/skip/" -Recurse -Force
+          Copy-Item "target/release/victory.exe" "$root/target/release/victory.exe"
+          Copy-Item "README_TR.md" "$root/README_TR.md"
+          @'
+          VICTORY RX580 - PORTABLE PACKAGE
+          
+          1. Extract this entire folder before running.
+          2. Start VictoryControl.exe (no administrator rights).
+          3. Select the folder containing your own game_scarlett_master.exe.
+          4. Keep "Sadece kontrol et" checked for the first check.
+          5. Real launch requires the official Microsoft DirectX Agility SDK D3D12Core.dll
+             at target/release/D3D12/D3D12Core.dll (create the D3D12 folder).
+          6. The game files are NOT included. Use only your own legally obtained files.
+          
+          Experimental software. GPU hangs and crashes are possible. Save your work.
+          '@ | Set-Content "$root/PAKET-BILGISI.txt" -Encoding UTF8
+
+      - name: Verify package contents
+        shell: pwsh
+        run: |
+          $root = "package/Victory-RX580"
+          $required = @(
+            "$root/VictoryControl.exe",
+            "$root/target/release/victory.exe",
+            "$root/rx580/run_rx580.ps1",
+            "$root/rx580/modmenu/bin/Release/net8.0-windows/modmenu.exe"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) { throw "Paket dosyasi eksik: $file" }
+          }
+          Get-ChildItem $root -Recurse -File | Measure-Object | Format-List
+
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Victory-RX580-Windows-x64
+          path: package/Victory-RX580
+          if-no-files-found: error
+          retention-days: 14
