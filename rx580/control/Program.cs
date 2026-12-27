@@ -21,7 +21,7 @@ internal sealed class MainForm : Form
     private readonly TextBox gamePath = new() { ReadOnly = true };
     private readonly TextBox exePath = new() { ReadOnly = true };
     private readonly ComboBox resolution = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly CheckBox dryRun = new() { Text = "Önce güvenli kontrol yap", Checked = true, AutoSize = true };
+    private readonly CheckBox dryRun = new() { Text = "Sadece kontrol et (oyunu başlatma)", Checked = false, AutoSize = true };
     private readonly CheckBox sound = new() { Text = "Oyun sesini açık tut", AutoSize = true };
     private readonly CheckBox shadows = new() { Text = "Güneş gölgelerini koru", AutoSize = true };
     private readonly CheckBox quality = new() { Text = "Görsel kaliteyi koru (FPS düşebilir)", AutoSize = true };
@@ -137,6 +137,8 @@ internal sealed class MainForm : Form
         dryRun.SetBounds(18, 16, 310, 25);
         dryRun.ForeColor = Color.Gainsboro;
         actionCard.Controls.Add(dryRun);
+        status.Location = new Point(175, 57);
+        actionCard.Controls.Add(status);
         dryCheck.SetBounds(18, 48, 140, 38);
         StyleButton(dryCheck, false);
         dryCheck.Click += async (_, _) => await StartLauncher(true);
